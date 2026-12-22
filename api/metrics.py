@@ -24,8 +24,10 @@ _PROGRESS_PERSIST_INTERVAL = 1.0
 _loop_progress_state: dict = {}
 _last_progress_persist: dict = {}
 
-# Heartbeats are cheap but frequent; write at most once per interval.
-HEARTBEAT_WRITE_INTERVAL = 60.0
+# Heartbeats are cheap but frequent; write at most once per interval. Keep the
+# write cadence well below HEARTBEAT_THRESHOLD so a long worker cycle is still
+# reported as online.
+HEARTBEAT_WRITE_INTERVAL = 30.0
 _last_heartbeat_write: dict = {}
 
 

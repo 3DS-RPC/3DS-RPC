@@ -44,7 +44,22 @@ logging.basicConfig(level=logging.INFO)
 
 _startup_comment_done: bool = False
 
+# How often the worker refreshes its heartbeat while cycles are running. This
+# is deliberately independent of cycle progress: a slow Pretendo friend sync
+# can spend many minutes pacing batches without finishing a loop, and /status
+# should still report the backend as online.
+HEARTBEAT_INTERVAL = 15.0
+
 network: NetworkType = NetworkType.NINTENDO
+
+
+async def _heartbeat_loop(network: NetworkType, interval: float) -> None:
+	while True:
+		try:
+			update_backend_heartbeat(network)
+		except Exception as e:
+			print(f'Failed to update {network.lower_name()} heartbeat: {e}')
+		await anyio.sleep(interval)
 
 
 async def main():
@@ -60,14 +75,20 @@ async def main():
 	init_db(metrics_db)
 	reset_metrics(network)
 
-	# Consecutive outage cycles, for log messages.
-	consecutive_outages = 0
-
 	config = WorkerConfig.from_env()
 	connection = FriendsConnection(network)
 	# Let one full Pretendo batch use the initial burst instead of waiting for
 	# tokens before the first batch.
 	pacer = Pacer(config.pace_config, min_capacity=config.friend_batch_size)
+
+	async with anyio.create_task_group() as tasks:
+		tasks.start_soon(_heartbeat_loop, network, HEARTBEAT_INTERVAL)
+		await _worker_loop(network, session, config, connection, pacer)
+
+
+async def _worker_loop(network: NetworkType, session: Session, config: WorkerConfig, connection: FriendsConnection, pacer: Pacer) -> None:
+	# Consecutive outage cycles, for log messages.
+	consecutive_outages = 0
 	last_idle_log = 0.0
 
 	while True:
@@ -194,6 +215,7 @@ async def run_cycle(friends_client: friends.FriendsClientV1, session: Session, n
 
 	with anyio.fail_after(FRIEND_LIST_SECONDS):
 		actual = await friends_client.get_all_friends()
+	update_backend_heartbeat(network)
 	remote_read_complete = bool(actual)
 	add_errors, current_friends = await reconcile_friends(
 		friends_client,
@@ -203,6 +225,7 @@ async def run_cycle(friends_client: friends.FriendsClientV1, session: Session, n
 		pacer,
 		batch_size=batch_size,
 	)
+	update_backend_heartbeat(network)
 	present_pids = {friend.pid for friend in current_friends}
 	poll_time = int(time.time())
 	processed = 0
@@ -222,7 +245,8 @@ async def run_cycle(friends_client: friends.FriendsClientV1, session: Session, n
 		skipped = [entry for entry in plan.poll if entry.pid in failed_add_pids]
 
 		# Profile RPCs run before writes so the cycle can commit once without a SQLite lock.
-		profile_updates = await fetch_profile_updates(friends_client, polled_present, current_friends)
+		profile_updates = await fetch_profile_updates(friends_client, polled_present, current_friends, network)
+		update_backend_heartbeat(network)
 
 		if polled_present:
 			await update_presences(
@@ -347,7 +371,9 @@ async def _reconcile_pretendo(friends_client, desired, actual, desired_set, exis
 	removed = 0
 	for batch in _chunks(removals, batch_size):
 		await _pace(pacer, len(batch))
+		update_backend_heartbeat(network)
 		errors = await _run_friend_batch(friends_client, [('remove', friend) for friend in batch])
+		update_backend_heartbeat(network)
 		batch_failed = False
 		for friend, error in zip(batch, errors):
 			if error is None:
@@ -365,7 +391,9 @@ async def _reconcile_pretendo(friends_client, desired, actual, desired_set, exis
 	added = 0
 	for batch in _chunks(additions, batch_size):
 		await _pace(pacer, len(batch))
+		update_backend_heartbeat(network)
 		errors = await _run_friend_batch(friends_client, [('add', entry) for entry in batch])
+		update_backend_heartbeat(network)
 		batch_failed = False
 		for entry, error in zip(batch, errors):
 			if error is None:

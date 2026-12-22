@@ -13,7 +13,7 @@ from sqlalchemy import update
 from api.health import HEALTH_DEGRADED, HEALTH_ERROR, HEALTH_OK, health_reason_label
 from api.love import principal_id_to_friend_code
 from api.love2 import MiiData
-from api.metrics import advance_loop_progress
+from api.metrics import advance_loop_progress, update_backend_heartbeat
 from api.networks import NetworkType
 from api.settings import (
     PRESENCE_SECONDS,
@@ -183,7 +183,7 @@ async def _fetch_miis(friends_client, relationships):
         return miis
 
 
-async def fetch_profile_updates(friends_client, added_friends, current_friends_list) -> list[ProfileUpdate]:
+async def fetch_profile_updates(friends_client, added_friends, current_friends_list, network: NetworkType | None = None) -> list[ProfileUpdate]:
     """Fetches profile data in batches without touching the database."""
     now = time.time()
     retry_at = int(now + PROFILE_RETRY_COOLDOWN_SECONDS)
@@ -201,6 +201,7 @@ async def fetch_profile_updates(friends_client, added_friends, current_friends_l
     updates: list[ProfileUpdate] = []
 
     for batch in _chunks(candidates, PROFILE_BATCH_SIZE):
+        update_backend_heartbeat(network)
         try:
             infos = await _fetch_infos(friends_client, [entry.pid for entry, _ in batch])
         except Exception as e:
@@ -249,6 +250,7 @@ async def fetch_profile_updates(friends_client, added_friends, current_friends_l
             relationship.friend_code = 0
             mii_batch.append((entry, values, relationship, refresh_eligible))
 
+        update_backend_heartbeat(network)
         if not mii_batch:
             continue
 
