@@ -124,7 +124,7 @@ block content
                 active = active == 'False';
                 var xmlHttp = new XMLHttpRequest();
                 xmlHttp.open( "POST", "/api/toggle/" + fc + "/", false );
-                xmlHttp.send( [token, +active, network] );
+                xmlHttp.send( ['', +active, network] );
                 if (xmlHttp.responseText == 'success!') {
                     location.reload();
                 } else {
@@ -134,7 +134,7 @@ block content
             function deleteCode(fc, network) {
                 var xmlHttp = new XMLHttpRequest();
                 xmlHttp.open( "POST", "/api/delete/" + fc + "/", false );
-                xmlHttp.send([token, network]);
+                xmlHttp.send(['', network]);
                 if (xmlHttp.responseText == 'success!') {
                     location.reload();
                 } else {
@@ -144,7 +144,7 @@ block content
             function refreshCode(fc, network) {
                 var xmlHttp = new XMLHttpRequest();
                 xmlHttp.open( "POST", "/api/refresh/" + fc + "/", false );
-                xmlHttp.send([token, network]);
+                xmlHttp.send(['', network]);
                 if (xmlHttp.responseText == 'success!') {
                     location.reload();
                 } else if (/session is invalid/i.test(xmlHttp.responseText)) {

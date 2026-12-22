@@ -15,11 +15,18 @@ nav.sb-topnav.navbar.navbar-expand.navbar-dark(id = 'topnav')
     ul.navbar-nav.ms-auto.ms-md-0.me-3.me-lg-4
         li.nav-item.dropdown
             a#navbarDropdown.nav-link.dropdown-toggle(href='#' role='button' data-bs-toggle='dropdown' aria-expanded='false')
+                html {% if data['pfp'] %}
+                img.profile-picture(src = '{{ data["pfp"] }}')
+                html {% else %}
                 i.fas.fa-user.fa-fw
+                html {% endif %}
             ul.dropdown-menu.dropdown-menu-end(aria-labelledby='navbarDropdown')#accountDropdown
+                html {% if data['loggedIn'] %}
                 li
-                    a.dropdown-item(href='/consoles')
+                    a.dropdown-item(href='/consoles') {{ data["username"] }}'s consoles
                 li
                     a.dropdown-item(href='javascript:deleteLogin()') Logout
+                html {% else %}
                 li
                     a.dropdown-item(href='/discord') Register
+                html {% endif %}

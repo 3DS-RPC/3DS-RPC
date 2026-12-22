@@ -14,9 +14,11 @@ block content
                     a(href='/{{ data["url"] }}?network={{ data["network"]}}')
                         | Try Profile
                     br
+                    html {% if data['loggedIn'] %}
                     a(href='/consoles')#addToConsoles
                         | Go to Consoles
                         br
+                    html {% endif %}
                     a(href='/')
                         i.fas.fa-arrow-left.me-1
                         | Return to Home
@@ -27,16 +29,14 @@ block content
         function addConsole() {
             var xmlHttp = new XMLHttpRequest();
             xmlHttp.open( "POST", "/api/toggle/" + fc + "/", false );
-            xmlHttp.send( [token, 1, network] );
+            xmlHttp.send( ['', 1, network] );
             if (xmlHttp.responseText !== 'success!') {
                 redirectOnFailure(xmlHttp.responseText);
             }
         }
         onload = (event) => {
-          if (document.cookie.includes('token')) {
+          if (document.getElementById('addToConsoles')) {
               addConsole();
-          } else {
-              document.getElementById('addToConsoles').remove();
           }
         };
         

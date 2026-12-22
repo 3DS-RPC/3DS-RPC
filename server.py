@@ -582,6 +582,17 @@ def user_from_token(token: str) -> Discord:
     return result
 
 
+def session_user() -> Discord | None:
+    """Return the logged-in account for this request, or None if there isn't one."""
+    token = request.cookies.get('token')
+    if not token:
+        return None
+    try:
+        return user_from_token(token)
+    except UserError:
+        return None
+
+
 def clear_session_cookies(response):
     response.set_cookie('token', '', expires=0, path='/')
     response.set_cookie('user', '', expires=0, path='/')
@@ -777,12 +788,15 @@ def sidenav():
         return format_uptime(metrics['uptime_seconds'])
     
     frontend_uptime_seconds = (datetime.datetime.now(datetime.UTC) - frontend_uptime).total_seconds()
-    
+    logged_in = session_user() is not None
     data = {
         'uptime': format_uptime(frontend_uptime_seconds),
         'nintendo-uptime-backend': f'Nintendo Backend: {format_uptime_or_offline(nintendo_metrics)}',
         'pretendo-uptime-backend': f'Pretendo Backend: {format_uptime_or_offline(pretendo_metrics)}',
         'status': status,
+        'loggedIn': logged_in,
+        'username': request.cookies.get('user', '') if logged_in else '',
+        'pfp': request.cookies.get('pfp', '') if logged_in else '',
     }
     return data
 
@@ -1119,6 +1133,24 @@ def discord_connect():
     return redirect('/connect')
 
 
+@app.route('/logout', methods=['POST'])
+def logout():
+    token = request.cookies.get('token')
+    if token:
+        try:
+            db.session.execute(
+                update(Discord)
+                .where(Discord.site_session_token == token)
+                .values(site_session_token=None)
+            )
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            app.logger.exception('failed to clear site session token on logout')
+    response = make_response(redirect('/'))
+    return clear_session_cookies(response)
+
+
 # Error page
 @app.route('/error')
 def error_page():
@@ -1141,7 +1173,8 @@ def success():
     data = {
         'url': 'user/' + request.args.get('fc'),
         'fc': request.args.get('fc'),
-        'network': request.args.get('network')
+        'network': request.args.get('network'),
+        'loggedIn': session_user() is not None,
     }
     return render_template('dist/success.html', data=data)
 
@@ -1446,7 +1479,7 @@ def toggler(friend_code: int):
     parts = request.data.decode('utf-8', 'replace').split(',')
     if len(parts) < 2:
         return 'failure!\nmalformed request!'
-    token = parts[0]
+    token = parts[0].strip() or request.cookies.get('token', '')
     if parts[1].strip() not in ('0', '1'):
         return 'failure!\nmalformed request!'
     active = parts[1].strip() == '1'
@@ -1546,7 +1579,7 @@ def deleter(friend_code: int):
     except FriendCodeValidityError:
         return 'failure!\nthat is not a real friendCode!'
     parts = request.data.decode('utf-8', 'replace').split(',')
-    token = parts[0]
+    token = parts[0].strip() or request.cookies.get('token', '')
     network = NetworkType.NINTENDO
     if len(parts) > 1 and parts[1]:
         network = name_to_network_type(parts[1])
@@ -1589,7 +1622,7 @@ def refresher(friend_code: int):
     data = request.data.decode('utf-8', 'replace').split(',')
     if len(data) < 2:
         return 'failure!\nmalformed request!'
-    token = data[0]
+    token = data[0].strip() or request.cookies.get('token', '')
     network = name_to_network_type(data[1])
     try:
         discord_id = user_from_token(token).id
