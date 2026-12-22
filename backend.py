@@ -65,6 +65,7 @@ async def main():
 
 	config = WorkerConfig.from_env()
 	connection = FriendsConnection(network)
+	pacer = Pacer(config.pace_config)
 	last_idle_log = 0.0
 
 	while True:
@@ -135,7 +136,7 @@ async def main():
 				plan,
 				now,
 				config.scheduler_config,
-				config.pace_config,
+				pacer,
 				config.startup_delay,
 			)
 			consecutive_outages = 0
