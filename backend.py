@@ -65,7 +65,9 @@ async def main():
 
 	config = WorkerConfig.from_env()
 	connection = FriendsConnection(network)
-	pacer = Pacer(config.pace_config)
+	# Let one full Pretendo batch use the initial burst instead of waiting for
+	# tokens before the first batch.
+	pacer = Pacer(config.pace_config, min_capacity=config.friend_batch_size)
 	last_idle_log = 0.0
 
 	while True:
@@ -138,6 +140,7 @@ async def main():
 				config.scheduler_config,
 				pacer,
 				config.startup_delay,
+				config.friend_batch_size,
 			)
 			consecutive_outages = 0
 			config.backoff_config.reset()
@@ -177,7 +180,7 @@ async def main():
 		await anyio.sleep(config.loop_delay)
 
 
-async def run_cycle(friends_client: friends.FriendsClientV1, session: Session, network: NetworkType, plan: scheduler.Plan, now: int, config: scheduler.Config, pacer: Pacer, startup_delay: float) -> int:
+async def run_cycle(friends_client: friends.FriendsClientV1, session: Session, network: NetworkType, plan: scheduler.Plan, now: int, config: scheduler.Config, pacer: Pacer, startup_delay: float, batch_size: int = 1) -> int:
 	"""Applies one window plan: reconcile, poll what is due, persist state."""
 	global _startup_comment_done
 	if not _startup_comment_done:
@@ -192,7 +195,14 @@ async def run_cycle(friends_client: friends.FriendsClientV1, session: Session, n
 	with anyio.fail_after(FRIEND_LIST_SECONDS):
 		actual = await friends_client.get_all_friends()
 	remote_read_complete = bool(actual)
-	add_errors, current_friends = await reconcile_friends(friends_client, network, plan.window, actual, pacer)
+	add_errors, current_friends = await reconcile_friends(
+		friends_client,
+		network,
+		plan.window,
+		actual,
+		pacer,
+		batch_size=batch_size,
+	)
 	present_pids = {friend.pid for friend in current_friends}
 	poll_time = int(time.time())
 	processed = 0
@@ -279,13 +289,43 @@ def build_remote_map(window, current_friends) -> dict[str, int]:
 	return remote
 
 
-async def _pace(pacer: Pacer) -> None:
-	wait = pacer.reserve(time.monotonic())
+async def _pace(pacer: Pacer, cost: int = 1) -> None:
+	wait = pacer.reserve(time.monotonic(), cost)
 	if wait > 0:
 		await anyio.sleep(wait)
 
 
-async def reconcile_friends(friends_client: friends.FriendsClientV1, network: NetworkType, desired: list[scheduler.Entry], actual: list[friends.FriendRelationship], pacer: Pacer) -> tuple[list[tuple], list[friends.FriendRelationship]]:
+def _chunks(items, size: int):
+	for start in range(0, len(items), size):
+		yield items[start:start + size]
+
+
+async def _run_friend_batch(friends_client, operations):
+	"""Runs one batched set of add/remove calls concurrently.
+
+	Only small single-packet requests are batched, and each operation keeps its
+	own timeout so one slow/failed call cannot hold up or cancel the batch.
+	"""
+	errors: list[BaseException | None] = [None] * len(operations)
+
+	async def run_one(index: int, operation: tuple[str, object]) -> None:
+		kind, item = operation
+		try:
+			with anyio.fail_after(FRIEND_OP_SECONDS):
+				if kind == 'remove':
+					await friends_client.remove_friend_by_principal_id(item.pid)
+				else:
+					await friends_client.add_friend_by_principal_id(0, item.pid)
+		except Exception as e:
+			errors[index] = e
+
+	async with anyio.create_task_group() as group:
+		for index, operation in enumerate(operations):
+			group.start_soon(run_one, index, operation)
+	return errors
+
+
+async def reconcile_friends(friends_client: friends.FriendsClientV1, network: NetworkType, desired: list[scheduler.Entry], actual: list[friends.FriendRelationship], pacer: Pacer, batch_size: int = 1) -> tuple[list[tuple], list[friends.FriendRelationship]]:
 	"""Applies the delta to the remote friend list."""
 	desired_pids = [entry.pid for entry in desired]
 	desired_set = set(desired_pids)
@@ -295,43 +335,48 @@ async def reconcile_friends(friends_client: friends.FriendsClientV1, network: Ne
 		return [], actual
 
 	if network == NetworkType.PRETENDO:
-		return await _reconcile_pretendo(friends_client, desired, actual, desired_set, existing_pids, pacer)
+		return await _reconcile_pretendo(friends_client, desired, actual, desired_set, existing_pids, pacer, batch_size=batch_size)
 	return await _reconcile_nintendo(friends_client, desired, desired_pids)
 
 
-async def _reconcile_pretendo(friends_client, desired, actual, desired_set, existing_pids, pacer) -> tuple[list[tuple], list[friends.FriendRelationship]]:
+async def _reconcile_pretendo(friends_client, desired, actual, desired_set, existing_pids, pacer, batch_size: int = 1) -> tuple[list[tuple], list[friends.FriendRelationship]]:
 	add_errors: list[tuple] = []
+	batch_size = max(1, batch_size)
 
+	removals = [friend for friend in actual if friend.pid not in desired_set]
 	removed = 0
-	for friend in actual:
-		if friend.pid in desired_set:
-			continue
-		await _pace(pacer)
-		try:
-			with anyio.fail_after(FRIEND_OP_SECONDS):
-				await friends_client.remove_friend_by_principal_id(friend.pid)
-			pacer.on_success()
-			removed += 1
-		except Exception as e:
+	for batch in _chunks(removals, batch_size):
+		await _pace(pacer, len(batch))
+		errors = await _run_friend_batch(friends_client, [('remove', friend) for friend in batch])
+		batch_failed = False
+		for friend, error in zip(batch, errors):
+			if error is None:
+				pacer.on_success()
+				removed += 1
+			else:
+				batch_failed = True
+				print(f'Failed to remove friend {friend.pid}: {error}')
+		if batch_failed:
 			pacer.on_pressure()
-			print(f'Failed to remove friend {friend.pid}: {e}')
 	if removed:
 		print(f'Removed {removed} departed friend(s)')
 
+	additions = [entry for entry in desired if entry.pid not in existing_pids]
 	added = 0
-	for entry in desired:
-		if entry.pid in existing_pids:
-			continue
-		await _pace(pacer)
-		try:
-			with anyio.fail_after(FRIEND_OP_SECONDS):
-				await friends_client.add_friend_by_principal_id(0, entry.pid)
-			pacer.on_success()
-			added += 1
-		except Exception as e:
+	for batch in _chunks(additions, batch_size):
+		await _pace(pacer, len(batch))
+		errors = await _run_friend_batch(friends_client, [('add', entry) for entry in batch])
+		batch_failed = False
+		for entry, error in zip(batch, errors):
+			if error is None:
+				pacer.on_success()
+				added += 1
+			else:
+				batch_failed = True
+				add_errors.append((entry.pid, error))
+				print(f'Failed to add friend {entry.friend_code}: {error}')
+		if batch_failed:
 			pacer.on_pressure()
-			add_errors.append((entry.pid, e))
-			print(f'Failed to add friend {entry.friend_code}: {e}')
 	if added or add_errors:
 		print(f'Added {added}/{len(desired)} friends ({len(add_errors)} errors)')
 

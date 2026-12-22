@@ -44,6 +44,10 @@ PRETENDO_PID_HMAC:str = "" # Sniff console traffic or dump from friends title sa
 PRETENDO_REGION:int = 1 # USA
 PRETENDO_LANGUAGE:int = 1 # English
 
+# Pretendo friend adds/removes per paced batch. 1 = one at a time;
+# set e.g. 10 to send up to 10 operations in parallel per pacing window.
+PRETENDO_FRIEND_BATCH_SIZE:int = 1
+
 #########################
 # Now, Discord secrets! #
 # Keep in mind that you #

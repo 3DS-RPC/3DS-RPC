@@ -89,9 +89,9 @@ block content
                 span.status-pill.semi(id = 'global-status') Checking...
             .card-body
                 p.mb-0.small.text-muted
-                    | Live view of the backend queues for each network. Progress advances as
-                    | each console is checked, so it reflects how quickly the network can be
-                    | iterated right now.
+                    | Live view of the backend queues for each network. Bars keep their last
+                    | completed progress while a cycle is syncing, then advance as each console
+                    | is checked so they reflect how quickly the network can be iterated right now.
                     span(id = 'status-cache-age')
 
         html {% for network in ('nintendo', 'pretendo') %}

@@ -106,6 +106,20 @@ python backend.py --network pretendo
 
 Replace `nintendo` or `pretendo` as needed.
 
+### Optional: Pretendo friend batches
+
+Pretendo adds/removes one friend per RPC by default. To send up to 10 operations
+in parallel per pacing window, set this in `api/private.py`:
+
+```py
+PRETENDO_FRIEND_BATCH_SIZE: int = 10
+```
+
+The environment variables `PRETENDO_FRIEND_BATCH_SIZE` / `FRIEND_OP_BATCH_SIZE`
+can still override the config file. The batch reserves its full size from the
+pacer, so `FRIEND_OP_RATE` and `FRIEND_OP_BURST` continue to control operations
+per second; raise `FRIEND_OP_RATE` as needed for bulk batches.
+
 ---
 
 You are now ready to run the backend!

@@ -333,7 +333,7 @@ _PROGRESS_LANES = ('fast', 'slow')
 
 
 def _new_lane(total: int) -> dict:
-    return {'current': 0, 'total': total, 'skipped': 0, 'failed': 0}
+    return {'current': 0, 'total': total, 'skipped': 0, 'failed': 0, 'started': False}
 
 
 def _lane_complete(lane: dict) -> bool:
@@ -364,23 +364,36 @@ def _persist_loop_progress(lane_name: str, lane: dict, network: NetworkType, com
     _last_progress_persist[(network, lane_name)] = now
 
 
+def _persist_loop_mode(network: NetworkType, mode: str) -> None:
+    """Mark a cycle active without wiping the previously displayed bars."""
+    from database import BackendMetrics as DBBackendMetrics
+    session = _shared_session()
+    session.execute(
+        update(DBBackendMetrics)
+        .where(DBBackendMetrics.network == network)
+        .values(loop_mode=mode)
+    )
+    session.commit()
+
+
 def begin_cycle_progress(fast_total: int, slow_total: int, network: NetworkType | None = None) -> None:
-    """Reset progress for both lanes once this cycle's poll set is known."""
+    """Start a cycle without clearing lanes until they actually advance.
+
+    Keeping the last completed bar visible avoids an empty 0/N bar while a
+    slow Pretendo friend sync is still running. Empty lanes are never reset.
+    """
     if network is None:
         return
     lanes = {
         'fast': _new_lane(fast_total),
         'slow': _new_lane(slow_total),
     }
-    if fast_total and slow_total:
-        mode = 'mixed'
-    elif fast_total:
-        mode = 'fast'
-    else:
-        mode = 'slow'
+    active = [name for name in _PROGRESS_LANES if lanes[name]['total'] > 0]
+    if not active:
+        return
+    mode = 'mixed' if len(active) == 2 else active[0]
     _loop_progress_state[network] = {'lanes': lanes, 'mode': mode}
-    _persist_loop_progress('fast', lanes['fast'], network)
-    _persist_loop_progress('slow', lanes['slow'], network, commit=True, loop_mode=mode)
+    _persist_loop_mode(network, mode)
 
 
 def _select_lane(state: dict, mode: str | None) -> tuple[str, dict] | None:
@@ -401,14 +414,18 @@ def _bump_progress(network: NetworkType | None, field: str, amount: int, mode: s
     if selected is None:
         return
     mode, lane = selected
+    if lane['total'] <= 0:
+        return
     if field == 'current':
         lane['current'] = min(lane['total'] - lane['skipped'] - lane['failed'], lane['current'] + amount)
     else:
         remaining = max(0, lane['total'] - lane['current'] - lane['failed'] if field == 'skipped' else lane['total'] - lane['current'] - lane['skipped'])
         lane[field] = min(remaining, lane[field] + amount)
 
+    first = not lane['started']
+    lane['started'] = True
     now = time.time()
-    if _lane_complete(lane) or now - _last_progress_persist.get((network, mode), 0.0) >= _PROGRESS_PERSIST_INTERVAL:
+    if first or _lane_complete(lane) or now - _last_progress_persist.get((network, mode), 0.0) >= _PROGRESS_PERSIST_INTERVAL:
         _persist_loop_progress(mode, lane, network)
 
 
@@ -435,7 +452,9 @@ def flush_loop_progress(network: NetworkType | None = None) -> None:
     if state is None:
         return
     for lane_name in _PROGRESS_LANES:
-        _persist_loop_progress(lane_name, state['lanes'][lane_name], network)
+        lane = state['lanes'][lane_name]
+        if lane['total'] > 0 and lane.get('started'):
+            _persist_loop_progress(lane_name, lane, network)
 
 
 def is_backend_online(metrics: dict | None) -> bool:

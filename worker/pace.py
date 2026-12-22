@@ -42,10 +42,10 @@ class PaceConfig:
 
 
 class Pacer:
-    def __init__(self, config: PaceConfig | None = None, now: float | None = None):
+    def __init__(self, config: PaceConfig | None = None, now: float | None = None, min_capacity: float = 1.0):
         self.config = config or PaceConfig()
         self.rate = max(self.config.rate, self.config.min_rate)
-        self.capacity = max(1.0, self.config.burst)
+        self.capacity = max(1.0, self.config.burst, float(min_capacity))
         self.tokens = self.capacity
         self.last = time.monotonic() if now is None else now
 
@@ -54,16 +54,23 @@ class Pacer:
             self.tokens = min(self.capacity, self.tokens + (now - self.last) * self.rate)
             self.last = now
 
-    def reserve(self, now: float) -> float:
-        """Reserves one operation and returns how long to wait before it."""
+    def reserve(self, now: float, cost: float = 1.0) -> float:
+        """Reserves operations and returns how long to wait before them.
+
+        A batch reserves its whole size at once so pacing stays in operations
+        per second while the batch itself can be sent in parallel.
+        """
+        cost = max(1.0, float(cost))
         self._refill(now)
-        if self.tokens >= 1.0:
-            self.tokens -= 1.0
+        if self.tokens >= cost:
+            self.tokens -= cost
             return 0.0
 
-        wait = (1.0 - self.tokens) / self.rate
+        wait = (cost - self.tokens) / self.rate
         self.tokens = 0.0
-        self.last = now
+        # Batch waits consume their accrued tokens; single operations keep the
+        # original timestamp behaviour so existing pacing is unchanged.
+        self.last = now if cost == 1.0 else now + wait
         return wait
 
     def on_success(self) -> None:
