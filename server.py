@@ -33,18 +33,11 @@ from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from flask_migrate import Migrate
 from flask_sqlalchemy import SQLAlchemy
-from sqlalchemy import delete, func, insert, inspect, select, update
+from sqlalchemy import and_, delete, func, insert, inspect, select, update
 from sqlalchemy.exc import IntegrityError
 from werkzeug.middleware.proxy_fix import ProxyFix
 
-from api.eta import (
-    ETA_REFRESH_INTERVAL_SECONDS,
-    estimate_next_polls,
-    format_eta,
-    get_cache_generated_at,
-    get_cached_etas,
-    refresh_cache,
-)
+from api.eta import format_next_due
 from api.health import health_reason_label
 from api.love import FriendCodeValidityError, friend_code_to_principal_id
 from api.love2 import MiiData
@@ -55,7 +48,7 @@ from api.public import NINTENDO_BOT_FC, PRETENDO_BOT_FC
 from api.scheduler import forget_friend
 from api.settings import refresh_available, refresh_remaining
 from api.util import ProgressBar, build_title_indexes, getTitle
-from database import Base, Config, Discord, DiscordFriends, Friend, get_db_url
+from database import Base, Config, Discord, DiscordFriends, Friend, FriendSchedule, get_db_url
 
 try:
     from api.private import BOT_API_KEY
@@ -142,32 +135,6 @@ else:
     # Deployments that run `flask db upgrade` as a separate step can disable
     # the import-time migration to avoid racing multiple web workers.
     print('[DB] AUTO_MIGRATE=0; skipping automatic migrations.')
-
-
-_eta_cache_started = False
-_eta_cache_lock = threading.Lock()
-
-
-def _eta_cache_loop():
-    while True:
-        try:
-            with app.app_context():
-                refresh_cache(db.session)
-        except Exception:
-            app.logger.exception('ETA cache refresh failed')
-        time.sleep(ETA_REFRESH_INTERVAL_SECONDS)
-
-
-@app.before_request
-def _ensure_eta_cache():
-    global _eta_cache_started
-    if _eta_cache_started:
-        return
-    with _eta_cache_lock:
-        if _eta_cache_started:
-            return
-        _eta_cache_started = True
-    threading.Thread(target=_eta_cache_loop, name='eta-cache', daemon=True).start()
 
 
 from api.metrics import metrics_bp
@@ -1194,47 +1161,37 @@ def consoles():
         response = make_response(redirect('/connect'))
         return clear_session_cookies(response)
     connections = get_connected_consoles(discord_id)
-    eta_generated_at = get_cache_generated_at()
 
-    # Fetch every tracked console in one query per network instead of one per
-    # console: the consoles page is the hottest authenticated page.
+    # Fetch every tracked console and its schedule in one query per network
+    # instead of one per console: the consoles page is the hottest authenticated
+    # page. next_due_at is maintained by the worker; no scheduler replay needed.
     friends_by_console = {}
     for network_type in (NetworkType.NINTENDO, NetworkType.PRETENDO):
         codes = [c['friend_code'] for c in connections if c['network'] == network_type]
         if not codes:
             continue
-        rows = db.session.scalars(
-            select(Friend)
+        rows = db.session.execute(
+            select(Friend, FriendSchedule)
+            .outerjoin(
+                FriendSchedule,
+                and_(
+                    FriendSchedule.network == Friend.network,
+                    FriendSchedule.friend_code == Friend.friend_code,
+                ),
+            )
             .where(Friend.network == network_type)
             .where(Friend.friend_code.in_(codes))
         ).all()
-        for row in rows:
-            friends_by_console[(network_type, row.friend_code)] = row
-
-    # Build the ETA map with at most one scheduler replay per network.
-    etas = {}
-    for network_type in (NetworkType.NINTENDO, NetworkType.PRETENDO):
-        codes = {c['friend_code'] for c in connections if c['network'] == network_type}
-        if not codes:
-            continue
-        cached = get_cached_etas(network_type)
-        etas.update(cached)
-        needs_update = codes - cached.keys()
-        if eta_generated_at:
-            for code in codes:
-                row = friends_by_console.get((network_type, code))
-                if row is not None and row.last_updated > eta_generated_at:
-                    needs_update.add(code)
-        if needs_update:
-            etas.update(estimate_next_polls(db.session, network_type, needs_update))
+        for friend, schedule in rows:
+            friends_by_console[(network_type, friend.friend_code)] = (friend, schedule)
 
     for connection in connections:
         console = connection['friend_code']
         active = connection['active']
         network_type = connection['network']
         network = NetworkType(network_type)
-        result = friends_by_console.get((network, console))
-        eta = etas.get(console)
+        result, schedule = friends_by_console.get((network, console), (None, None))
+        due_at = schedule.next_due_at if schedule else None
         now = time.time()
         refresh_pending = bool(result.refresh_requested) if result else False
         cooldown_remaining = refresh_remaining(result.last_refresh, now) if result else 0
@@ -1261,7 +1218,7 @@ def consoles():
             'tracked': result is not None,
             'last_updated': result.last_updated if result else 0,
             'last_updated_text': format_relative_time(result.last_updated) if result else 'Never',
-            'next_update_text': format_eta(eta) if result else '',
+            'next_update_text': format_next_due(due_at) if result else '',
             'refresh_enabled': refresh_enabled,
             'refresh_text': refresh_text,
             # A console the backend can't track (no Friend row, or one that has
