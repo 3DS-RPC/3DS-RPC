@@ -18,6 +18,7 @@ from api.networks import NetworkType
 from api.settings import (
     PRESENCE_SECONDS,
     PROFILE_BATCH_SECONDS,
+    PROFILE_RETRY_COOLDOWN_SECONDS,
     REFRESH_COOLDOWN_SECONDS,
 )
 from database import DiscordFriends, Friend
@@ -26,7 +27,6 @@ from worker.failures import FailureClass, classify_error
 log = logging.getLogger(__name__)
 
 PROFILE_BATCH_SIZE = 20
-PROFILE_RETRY_COOLDOWN_SECONDS = 30 * 60
 
 
 def set_console_health(session, friend_code: str, network: NetworkType, health: str, reason: str | None = None, log_issue: bool = True) -> None:
@@ -45,7 +45,7 @@ def set_console_health(session, friend_code: str, network: NetworkType, health: 
         log.warning('[HEALTH] %s on %s -> %s: %s', friend_code, network.lower_name(), health, health_reason_label(reason))
 
 
-async def update_presences(friends_client, session, network: NetworkType, current_friend_pids: list[int], rotation_pids: set | None = None, lanes: dict[int, str] | None = None) -> None:
+async def update_presences(friends_client, session, network: NetworkType, current_friend_pids: list[int], rotation_pids: set | None = None, lanes: dict[int, str] | None = None) -> set[int]:
     """Reads presence and writes status fields. The caller owns the transaction."""
     try:
         with anyio.fail_after(PRESENCE_SECONDS):
@@ -129,6 +129,8 @@ async def update_presences(friends_client, session, network: NetworkType, curren
     for pid in current_friend_pids:
         friend_code = str(principal_id_to_friend_code(pid)).zfill(12)
         set_console_health(session, friend_code, network, HEALTH_OK)
+
+    return set(online_user_pids)
 
 
 @dataclass

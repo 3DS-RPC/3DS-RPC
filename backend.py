@@ -162,6 +162,8 @@ async def _worker_loop(network: NetworkType, session: Session, config: WorkerCon
 				pacer,
 				config.startup_delay,
 				config.friend_batch_size,
+				retry_cooldown=config.friend_op_retry_cooldown,
+				ops_budget=config.friend_ops_per_cycle,
 			)
 			consecutive_outages = 0
 			config.backoff_config.reset()
@@ -201,7 +203,21 @@ async def _worker_loop(network: NetworkType, session: Session, config: WorkerCon
 		await anyio.sleep(config.loop_delay)
 
 
-async def run_cycle(friends_client: friends.FriendsClientV1, session: Session, network: NetworkType, plan: scheduler.Plan, now: int, config: scheduler.Config, pacer: Pacer, startup_delay: float, batch_size: int = 1) -> int:
+def _log_cycle_timing(network: NetworkType, timings: dict[str, float], total: float, pacer: Pacer) -> None:
+	"""Log enough phase data to find Pretendo stalls without flooding fast cycles."""
+	if total < 1.0:
+		return
+	timestamp = dt.now(UTC).astimezone().strftime('%Y-%m-%d %H:%M:%S')
+	print(
+		f"[{timestamp}] {network.lower_name()} cycle timing: "
+		f"list={timings['list']:.2f}s reconcile={timings['reconcile']:.2f}s "
+		f"profiles={timings['profiles']:.2f}s presence={timings['presence']:.2f}s "
+		f"persist={timings['persist']:.2f}s commit={timings['commit']:.2f}s "
+		f"total={total:.2f}s pacer={pacer.rate:.2f} ops/s"
+	)
+
+
+async def run_cycle(friends_client: friends.FriendsClientV1, session: Session, network: NetworkType, plan: scheduler.Plan, now: int, config: scheduler.Config, pacer: Pacer, startup_delay: float, batch_size: int = 1, retry_cooldown: float = 0.0, ops_budget: int = 0) -> int:
 	"""Applies one window plan: reconcile, poll what is due, persist state."""
 	global _startup_comment_done
 	if not _startup_comment_done:
@@ -213,9 +229,13 @@ async def run_cycle(friends_client: friends.FriendsClientV1, session: Session, n
 		except Exception as e:
 			print(f'Failed to update comment: {e}')
 
+	cycle_started = time.perf_counter()
+	timings = {'list': 0.0, 'reconcile': 0.0, 'profiles': 0.0, 'presence': 0.0, 'persist': 0.0, 'commit': 0.0}
 	with anyio.fail_after(FRIEND_LIST_SECONDS):
 		actual = await friends_client.get_all_friends()
 	update_backend_heartbeat(network)
+	list_done = time.perf_counter()
+	timings['list'] = list_done - cycle_started
 	remote_read_complete = bool(actual)
 	add_errors, current_friends = await reconcile_friends(
 		friends_client,
@@ -224,8 +244,13 @@ async def run_cycle(friends_client: friends.FriendsClientV1, session: Session, n
 		actual,
 		pacer,
 		batch_size=batch_size,
+		retry_cooldown=retry_cooldown,
+		ops_budget=ops_budget,
 	)
 	update_backend_heartbeat(network)
+	reconcile_done = time.perf_counter()
+	timings['reconcile'] = reconcile_done - list_done
+	persist_done = reconcile_done
 	present_pids = {friend.pid for friend in current_friends}
 	poll_time = int(time.time())
 	processed = 0
@@ -247,9 +272,12 @@ async def run_cycle(friends_client: friends.FriendsClientV1, session: Session, n
 		# Profile RPCs run before writes so the cycle can commit once without a SQLite lock.
 		profile_updates = await fetch_profile_updates(friends_client, polled_present, current_friends, network)
 		update_backend_heartbeat(network)
+		profile_done = time.perf_counter()
+		timings['profiles'] = profile_done - reconcile_done
 
+		online_pids: set[int] = set()
 		if polled_present:
-			await update_presences(
+			online_pids = await update_presences(
 				friends_client,
 				session,
 				network,
@@ -257,6 +285,8 @@ async def run_cycle(friends_client: friends.FriendsClientV1, session: Session, n
 				rotation_pids={entry.pid for entry in polled_present},
 				lanes=lanes,
 			)
+		presence_done = time.perf_counter()
+		timings['presence'] = presence_done - profile_done
 
 		# Count polled/absent users; add failures are skipped.
 		for lane_name in ('fast', 'slow'):
@@ -271,7 +301,7 @@ async def run_cycle(friends_client: friends.FriendsClientV1, session: Session, n
 		apply_profile_updates(session, network, profile_updates)
 		processed = len(polled_present) + len(confirmed_absent) if remote_read_complete else 0
 		if skipped:
-			print(f'Skipped {len(skipped)} user(s): friend add failed')
+			print(f'Skipped {len(skipped)} user(s): friend add failed or deferred')
 		scheduler.record_poll_results(
 			session,
 			network,
@@ -282,18 +312,25 @@ async def run_cycle(friends_client: friends.FriendsClientV1, session: Session, n
 			poll_time,
 			config,
 			remote_read_complete,
+			online_pids=online_pids,
 		)
 		flush_loop_progress(network)
+		persist_done = time.perf_counter()
+		timings['persist'] = persist_done - presence_done
 
 	if not remote_read_complete:
 		print('Remote friend list read was empty; keeping the previous window and due times')
 		session.commit()
+		timings['commit'] = time.perf_counter() - persist_done
+		_log_cycle_timing(network, timings, time.perf_counter() - cycle_started, pacer)
 		return processed
 
 	# Persist the actual remote list for the next plan.
 	remote = build_remote_map(plan.window, current_friends)
 	scheduler.save_remote(session, network, remote, poll_time)
 	session.commit()
+	timings['commit'] = time.perf_counter() - persist_done
+	_log_cycle_timing(network, timings, time.perf_counter() - cycle_started, pacer)
 
 	return processed
 
@@ -349,7 +386,67 @@ async def _run_friend_batch(friends_client, operations):
 	return errors
 
 
-async def reconcile_friends(friends_client: friends.FriendsClientV1, network: NetworkType, desired: list[scheduler.Entry], actual: list[friends.FriendRelationship], pacer: Pacer, batch_size: int = 1) -> tuple[list[tuple], list[friends.FriendRelationship]]:
+# Friend add/remove failures that are specific to one console (bad code,
+# already-friended, full local list) used to retry every cycle and call
+# pacer.on_pressure(), halving the global Pretendo rate over and over. Keep a
+# per-PID cooldown so one bad row cannot throttle every other Pretendo user.
+# Values are (monotonic expiry, short failure description).
+_quarantined_friends: dict[int, tuple[float, str]] = {}
+
+
+def _is_friend_quarantined(pid: int, now: float | None = None) -> bool:
+	entry = _quarantined_friends.get(pid)
+	if entry is None:
+		return False
+	until = entry[0]
+	current = time.monotonic() if now is None else now
+	if current >= until:
+		_quarantined_friends.pop(pid, None)
+		return False
+	return True
+
+
+def _quarantine_friend(pid: int, error: BaseException | None, cooldown: float) -> None:
+	if cooldown <= 0:
+		return
+	if len(_quarantined_friends) > 2048:
+		now = time.monotonic()
+		for expired_pid, (until, _) in list(_quarantined_friends.items()):
+			if until <= now:
+				_quarantined_friends.pop(expired_pid, None)
+	reason = describe_failure(error) if error is not None else 'deferred'
+	_quarantined_friends[pid] = (time.monotonic() + cooldown, reason)
+
+
+def _clear_friend_quarantine(pid: int) -> None:
+	_quarantined_friends.pop(pid, None)
+
+
+def _should_pressure_pacer(errors: list[BaseException | None]) -> bool:
+	"""Only slow the whole Pretendo pacer for systemic/outage failures.
+
+	A single failed add/remove is normally local to that PID; quarantining the
+	PID handles it. Throttling the global pacer is reserved for clear outage/auth
+	errors or when at least half of a batch fails, which indicates rate pressure.
+	"""
+	failures = [error for error in errors if error is not None]
+	if not failures:
+		return False
+	for error in failures:
+		if classify_error(error) in (FailureClass.OUTAGE, FailureClass.AUTH):
+			return True
+	return len(failures) * 2 >= len(errors)
+
+
+def _take_friend_budget(items: list, budget: int | None) -> tuple[list, list]:
+	"""Splits items into the part allowed this cycle and the deferred tail."""
+	if budget is None:
+		return items, []
+	allowed = items[:max(0, budget)]
+	return allowed, items[len(allowed):]
+
+
+async def reconcile_friends(friends_client: friends.FriendsClientV1, network: NetworkType, desired: list[scheduler.Entry], actual: list[friends.FriendRelationship], pacer: Pacer, batch_size: int = 1, retry_cooldown: float = 0.0, ops_budget: int = 0) -> tuple[list[tuple], list[friends.FriendRelationship]]:
 	"""Applies the delta to the remote friend list."""
 	desired_pids = [entry.pid for entry in desired]
 	desired_set = set(desired_pids)
@@ -359,60 +456,117 @@ async def reconcile_friends(friends_client: friends.FriendsClientV1, network: Ne
 		return [], actual
 
 	if network == NetworkType.PRETENDO:
-		return await _reconcile_pretendo(friends_client, desired, actual, desired_set, existing_pids, pacer, batch_size=batch_size)
+		return await _reconcile_pretendo(
+			friends_client,
+			network,
+			desired,
+			actual,
+			desired_set,
+			existing_pids,
+			pacer,
+			batch_size=batch_size,
+			retry_cooldown=retry_cooldown,
+			ops_budget=ops_budget,
+		)
 	return await _reconcile_nintendo(friends_client, desired, desired_pids)
 
 
-async def _reconcile_pretendo(friends_client, desired, actual, desired_set, existing_pids, pacer, batch_size: int = 1) -> tuple[list[tuple], list[friends.FriendRelationship]]:
+async def _reconcile_pretendo(friends_client, network, desired, actual, desired_set, existing_pids, pacer, batch_size: int = 1, retry_cooldown: float = 0.0, ops_budget: int = 0) -> tuple[list[tuple], list[friends.FriendRelationship]]:
+	"""Reconciles Pretendo friends in small batches with bounded work per cycle.
+
+	Pretendo has no functional equivalent of Nintendo's single sync.
+	"""
 	add_errors: list[tuple] = []
 	batch_size = max(1, batch_size)
+	friends_now = list(actual)
+	remaining_budget = None if ops_budget <= 0 else ops_budget
 
-	removals = [friend for friend in actual if friend.pid not in desired_set]
-	removed = 0
-	for batch in _chunks(removals, batch_size):
+	removals = [friend for friend in friends_now if friend.pid not in desired_set]
+	quarantined_removals = 0
+	active_removals = []
+	for friend in removals:
+		if _is_friend_quarantined(friend.pid):
+			quarantined_removals += 1
+		else:
+			active_removals.append(friend)
+	planned_removals, deferred_removals = _take_friend_budget(active_removals, remaining_budget)
+	if remaining_budget is not None:
+		remaining_budget -= len(planned_removals)
+
+	removed_pids: set[int] = set()
+	for batch in _chunks(planned_removals, batch_size):
+		update_backend_heartbeat(network)
 		await _pace(pacer, len(batch))
 		update_backend_heartbeat(network)
 		errors = await _run_friend_batch(friends_client, [('remove', friend) for friend in batch])
 		update_backend_heartbeat(network)
-		batch_failed = False
+		if _should_pressure_pacer(errors):
+			pacer.on_pressure()
 		for friend, error in zip(batch, errors):
 			if error is None:
 				pacer.on_success()
-				removed += 1
+				removed_pids.add(friend.pid)
+				_clear_friend_quarantine(friend.pid)
 			else:
-				batch_failed = True
+				_quarantine_friend(friend.pid, error, retry_cooldown)
 				print(f'Failed to remove friend {friend.pid}: {error}')
-		if batch_failed:
-			pacer.on_pressure()
-	if removed:
-		print(f'Removed {removed} departed friend(s)')
+	if removed_pids:
+		friends_now = [friend for friend in friends_now if friend.pid not in removed_pids]
+		print(f'Removed {len(removed_pids)} departed friend(s)')
+	if quarantined_removals or deferred_removals:
+		print(f'Deferred {len(deferred_removals)} removal(s); {quarantined_removals} quarantined')
 
 	additions = [entry for entry in desired if entry.pid not in existing_pids]
-	added = 0
-	for batch in _chunks(additions, batch_size):
+	active_additions = []
+	quarantined_additions = 0
+	for entry in additions:
+		if _is_friend_quarantined(entry.pid):
+			quarantined_additions += 1
+			# Report skipped so run_cycle doesn't count the still-absent console
+			# as a departed friend and increment its miss/purge counter.
+			add_errors.append((entry.pid, None))
+		else:
+			active_additions.append(entry)
+	planned_additions, deferred_additions = _take_friend_budget(active_additions, remaining_budget)
+	for entry in deferred_additions:
+		add_errors.append((entry.pid, None))
+
+	added_pids: set[int] = set()
+	for batch in _chunks(planned_additions, batch_size):
+		update_backend_heartbeat(network)
 		await _pace(pacer, len(batch))
 		update_backend_heartbeat(network)
 		errors = await _run_friend_batch(friends_client, [('add', entry) for entry in batch])
 		update_backend_heartbeat(network)
-		batch_failed = False
+		if _should_pressure_pacer(errors):
+			pacer.on_pressure()
 		for entry, error in zip(batch, errors):
 			if error is None:
 				pacer.on_success()
-				added += 1
+				added_pids.add(entry.pid)
+				_clear_friend_quarantine(entry.pid)
 			else:
-				batch_failed = True
 				add_errors.append((entry.pid, error))
+				_quarantine_friend(entry.pid, error, retry_cooldown)
 				print(f'Failed to add friend {entry.friend_code}: {error}')
-		if batch_failed:
-			pacer.on_pressure()
-	if added or add_errors:
-		print(f'Added {added}/{len(desired)} friends ({len(add_errors)} errors)')
+	if added_pids:
+		# Update the in-memory roster from successful mutation results instead of
+		# a second full get_all_friends RPC on every churn cycle. The next cycle's
+		# initial fetch reconciles any server-side delay or drift.
+		for entry in desired:
+			if entry.pid in added_pids:
+				friend = friends.FriendRelationship()
+				friend.pid = entry.pid
+				friend.friend_code = 0
+				friend.is_complete = True
+				friends_now.append(friend)
+		print(f'Added {len(added_pids)} friend(s)')
+	if deferred_additions or quarantined_additions:
+		print(f'Deferred {len(deferred_additions)} add(s); {quarantined_additions} quarantined')
+	if add_errors:
+		print(f'Friend sync has {len(add_errors)} skipped/failed add(s)')
 
-	if removed or added:
-		with anyio.fail_after(FRIEND_LIST_SECONDS):
-			actual = await friends_client.get_all_friends()
-
-	return add_errors, actual
+	return add_errors, friends_now
 
 
 async def _reconcile_nintendo(friends_client, desired, desired_pids) -> tuple[list[tuple], list[friends.FriendRelationship]]:

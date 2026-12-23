@@ -56,6 +56,10 @@ class Friend(Base):
     favorite_game: Mapped[int] = mapped_column("favorite_game", BigInteger(), nullable=False)
     refresh_requested: Mapped[bool] = mapped_column("refresh_requested", nullable=False, default=False)
     last_refresh: Mapped[int] = mapped_column("last_refresh", BigInteger(), nullable=False, default=0)
+    # User-requested priority presence poll, limited to once per 24h.
+    # last_priority_check records the request time so cooldown applies while pending.
+    priority_check_requested: Mapped[bool] = mapped_column("priority_check_requested", nullable=False, default=False)
+    last_priority_check: Mapped[int] = mapped_column("last_priority_check", BigInteger(), nullable=False, default=0)
     # Last presence poll time, advanced every loop.
     last_updated: Mapped[int] = mapped_column("last_updated", BigInteger(), nullable=False, default=0)
     # Do not attempt another profile scrape before this time after a failure.

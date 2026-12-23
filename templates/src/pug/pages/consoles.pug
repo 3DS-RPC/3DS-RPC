@@ -25,10 +25,32 @@ block content
             }
             .console-grid {
                 display: grid;
-                grid-template-columns: .8fr 2.2fr .9fr .9fr 1.2fr;
+                grid-template-columns: .7fr 1.9fr 1.05fr 1.25fr 1fr 1.2fr;
                 align-items: center;
                 gap: .5rem;
                 width: 100%;
+            }
+            .tier-badge {
+                display: inline-block;
+                padding: .15rem .5rem;
+                border-radius: .75rem;
+                font-size: .68rem;
+                font-weight: 700;
+                letter-spacing: .04em;
+                text-transform: uppercase;
+                vertical-align: middle;
+            }
+            .tier-fast {
+                background-color: #d1f7d4;
+                color: #1b7d2f;
+            }
+            .tier-slow {
+                background-color: #fdeccd;
+                color: #925e08;
+            }
+            .tier-dormant {
+                background-color: #e2e3e5;
+                color: #383d41;
             }
             .console-grid .last-updated {
                 font-size: .8rem;
@@ -37,6 +59,12 @@ block content
             .console-grid .next-update {
                 font-size: .75rem;
                 color: #5b534c;
+            }
+            .console-grid .action-subtext {
+                font-size: .72rem;
+                color: #5b534c;
+                text-align: center;
+                margin-top: .15rem;
             }
             .console-grid > div {
                 display: flex;
@@ -91,7 +119,8 @@ block content
                     grid-template-columns: repeat(3, minmax(0, 1fr));
                     grid-template-areas:
                         'name name name'
-                        'enable refresh delete'
+                        'enable refresh priority'
+                        'delete delete delete'
                         'updated updated updated';
                     row-gap: .9rem;
                 }
@@ -110,6 +139,9 @@ block content
                 }
                 .console-refresh {
                     grid-area: refresh;
+                }
+                .console-priority-check {
+                    grid-area: priority;
                 }
                 .console-delete {
                     grid-area: delete;
@@ -154,6 +186,18 @@ block content
                     alert(xmlHttp.responseText.replace(/^failure!\s*/, ''));
                 }
             }
+            function priorityCheckCode(fc, network) {
+                var xmlHttp = new XMLHttpRequest();
+                xmlHttp.open( "POST", "/api/priority-check/" + fc + "/", false );
+                xmlHttp.send(['', network]);
+                if (xmlHttp.responseText == 'success!') {
+                    location.reload();
+                } else if (/session is invalid/i.test(xmlHttp.responseText)) {
+                    redirectOnFailure(xmlHttp.responseText);
+                } else {
+                    alert(xmlHttp.responseText.replace(/^failure!\s*/, ''));
+                }
+            }
 
         .card.shadow-lg.border-0.rounded-lg.mainCard(style = 'margin-bottom: 25px;')
             .card-header.console-list-header
@@ -165,6 +209,8 @@ block content
                     div
                         b Request Mii Update
                     div
+                        b Request Priority Check
+                    div
                         b Delete
                     div
                         b Last Updated
@@ -174,6 +220,9 @@ block content
                     .card-header
                         .console-title
                             b Console {{ loop.index0 + 1 }} ({{ console['fc'] }} on {{ console['network'].capitalize() }})
+                            html {% if console['tier'] %}
+                            span.tier-badge(class = "tier-{{ console['tier'] }}", title = 'Current queue tier') {{ console['tier'].capitalize() }}
+                            html {% endif %}
                             span.health-marker(class = "health-{{ console['health'] }}", title = '{{ console["health_reason_label"] }}')
                     .card-body.m-0.p-0
                         .console-grid.console-grid-body.p-3
@@ -197,6 +246,21 @@ block content
                                 html {% else %}
                                 span.text-muted(style = 'cursor: not-allowed; opacity: .65;')
                                     b {{ console['refresh_text'] }}
+                                html {% endif %}
+                                html {% if console['refresh_subtext'] %}
+                                div.action-subtext {{ console['refresh_subtext'] }}
+                                html {% endif %}
+                            .console-priority-check
+                                span.console-cell-label Priority Check
+                                html {% if console['priority_check_enabled'] %}
+                                a(href = "javascript:priorityCheckCode({{ console['fc'].replace('-', '') }}, '{{ console['network']}}');" style = 'text-decoration: none;')
+                                    b {{ console['priority_check_text'] }}
+                                html {% else %}
+                                span.text-muted(style = 'cursor: not-allowed; opacity: .65;')
+                                    b {{ console['priority_check_text'] }}
+                                html {% endif %}
+                                html {% if console['priority_check_subtext'] %}
+                                div.action-subtext {{ console['priority_check_subtext'] }}
                                 html {% endif %}
                             .console-delete
                                 span.console-cell-label Delete

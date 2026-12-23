@@ -11,8 +11,20 @@ from api.settings import env_float
 
 @dataclass
 class PaceConfig:
-    rate: float = 1.0
-    burst: float = 3.0
+    # Pretendo adds/removes friends one RPC each. A slow sweep also rotates
+    # users through the 100-friend remote window, so each polled offline user
+    # costs roughly one remove plus one add. With thousands of tracked users,
+    # the old 1 op/s ceiling could not finish a 30-minute sweep, and batches
+    # only concentrated the wait instead of increasing throughput. Four ops/s
+    # clears the ~3.1 ops/s needed for 2,793 users and leaves burst room for
+    # five-operation batches; lower it via FRIEND_OP_RATE if Pretendo throttles.
+    rate: float = 4.0
+    # Admit two full 5-op batches immediately after idle without a long first
+    # sleep. Larger bursts only help while tokens are available; the rate still
+    # governs sustained throughput.
+    burst: float = 10.0
+    # Keep the old conservative floor for pressure backoff so transient
+    # Pretendo errors cannot drive the worker below a gentle trickle.
     min_rate: float = 0.1
 
     @classmethod

@@ -45,10 +45,27 @@ from api.metrics import init_db
 from api.networks import NetworkType, name_to_network_type
 from api.private import CLIENT_ID, CLIENT_SECRET, DISCORD_SCOPE, HOST
 from api.public import NINTENDO_BOT_FC, PRETENDO_BOT_FC
+from api.scheduler import Config as SchedulerConfig
+from api.scheduler import Entry as SchedulerEntry
 from api.scheduler import forget_friend
-from api.settings import refresh_available, refresh_remaining
+from api.scheduler import tier as console_tier
+from api.settings import (
+    REFRESH_COOLDOWN_SECONDS,
+    priority_check_available,
+    priority_check_remaining,
+    refresh_available,
+    refresh_remaining,
+)
 from api.util import ProgressBar, build_title_indexes, getTitle
-from database import Base, Config, Discord, DiscordFriends, Friend, FriendSchedule, get_db_url
+from database import (
+    Base,
+    Config,
+    Discord,
+    DiscordFriends,
+    Friend,
+    FriendSchedule,
+    get_db_url,
+)
 
 try:
     from api.private import BOT_API_KEY
@@ -1185,6 +1202,7 @@ def consoles():
         for friend, schedule in rows:
             friends_by_console[(network_type, friend.friend_code)] = (friend, schedule)
 
+    scheduler_config = SchedulerConfig.from_env()
     for connection in connections:
         console = connection['friend_code']
         active = connection['active']
@@ -1196,14 +1214,66 @@ def consoles():
         refresh_pending = bool(result.refresh_requested) if result else False
         cooldown_remaining = refresh_remaining(result.last_refresh, now) if result else 0
         refresh_enabled = refresh_available(result.last_refresh, result.refresh_requested, now) if result else False
+        priority_check_pending = bool(result.priority_check_requested) if result else False
+        priority_check_cooldown_remaining = priority_check_remaining(result.last_priority_check, now) if result else 0
+        priority_check_enabled = priority_check_available(result.priority_check_requested, result.last_priority_check, now) if result else False
+        tier = ''
+        if result:
+            # Reuse the scheduler's own lane/dormant classification so the page
+            # can never drift from what the worker will actually schedule.
+            tier_entry = SchedulerEntry(
+                friend_code=result.friend_code,
+                pid=0,
+                online=bool(result.online),
+                last_online=int(result.last_online or 0),
+                account_creation=int(result.account_creation or 0),
+                refresh_requested=refresh_pending,
+                last_accessed=int(result.last_accessed or 0),
+                priority_check_requested=priority_check_pending,
+            )
+            tier = console_tier(tier_entry, int(now), scheduler_config)
         if not result:
             refresh_text = 'Request Mii Update'
+            refresh_subtext = ''
         elif refresh_pending:
             refresh_text = 'Update Requested'
+            # The 4-hour refresh cooldown begins when the worker performs the
+            # update, so before completion show the fixed post-update cooldown
+            # (or the active remaining time if one is already running).
+            if cooldown_remaining > 0:
+                if cooldown_remaining >= 3600:
+                    refresh_subtext = f'Available in ~{max(1, math.ceil(cooldown_remaining / 3600))}h'
+                else:
+                    refresh_subtext = f'Available in ~{max(1, math.ceil(cooldown_remaining / 60))} min'
+            else:
+                refresh_subtext = f'Next update available ~{max(1, round(REFRESH_COOLDOWN_SECONDS / 3600, 1)):g}h after this one'
         elif cooldown_remaining > 0:
-            refresh_text = f'Available in ~{max(1, math.ceil(cooldown_remaining / 60))} min'
+            if cooldown_remaining >= 3600:
+                refresh_text = f'Available in ~{max(1, math.ceil(cooldown_remaining / 3600))}h'
+            else:
+                refresh_text = f'Available in ~{max(1, math.ceil(cooldown_remaining / 60))} min'
+            refresh_subtext = ''
         else:
             refresh_text = 'Request Mii Update'
+            refresh_subtext = ''
+        priority_check_cooldown_text = ''
+        if priority_check_cooldown_remaining > 0:
+            if priority_check_cooldown_remaining >= 3600:
+                priority_check_cooldown_text = f'Available in ~{max(1, math.ceil(priority_check_cooldown_remaining / 3600))}h'
+            else:
+                priority_check_cooldown_text = f'Available in ~{max(1, math.ceil(priority_check_cooldown_remaining / 60))} min'
+        priority_check_subtext = ''
+        if not result:
+            priority_check_text = 'Request Priority Check'
+        elif priority_check_pending:
+            priority_check_text = 'Priority Check Requested'
+            # Show when the next request becomes available underneath the
+            # pending label so the owner still sees the 24-hour cooldown.
+            priority_check_subtext = priority_check_cooldown_text
+        elif priority_check_cooldown_remaining > 0:
+            priority_check_text = priority_check_cooldown_text
+        else:
+            priority_check_text = 'Request Priority Check'
         if result and result.username:
             username = result.username
         elif result:
@@ -1216,11 +1286,16 @@ def consoles():
             'active': active,
             'network': network.lower_name(),
             'tracked': result is not None,
+            'tier': tier,
             'last_updated': result.last_updated if result else 0,
             'last_updated_text': format_relative_time(result.last_updated) if result else 'Never',
             'next_update_text': format_next_due(due_at) if result else '',
             'refresh_enabled': refresh_enabled,
             'refresh_text': refresh_text,
+            'refresh_subtext': refresh_subtext,
+            'priority_check_enabled': priority_check_enabled,
+            'priority_check_text': priority_check_text,
+            'priority_check_subtext': priority_check_subtext,
             # A console the backend can't track (no Friend row, or one that has
             # never been evaluated - health_updated stays 0) has no real health
             # to report, so derive an error marker instead of a misleading "ok".
@@ -1607,6 +1682,9 @@ def refresher(friend_code: int):
         return 'failure!\nan update is already requested'
     cooldown_remaining = refresh_remaining(friend.last_refresh, time.time())
     if cooldown_remaining > 0:
+        if cooldown_remaining >= 3600:
+            hours = max(1, math.ceil(cooldown_remaining / 3600))
+            return f'failure!\ntry again in about {hours} hours'
         minutes = max(1, math.ceil(cooldown_remaining / 60))
         return f'failure!\ntry again in about {minutes} minutes'
     friend.refresh_requested = True
@@ -1616,6 +1694,63 @@ def refresher(friend_code: int):
         app.logger.exception('refresh request failed for %s on %s', fc, network.lower_name())
         db.session.rollback()
         return 'failure!\nwe couldn\'t request an update!'
+    return 'success!'
+
+
+# Request a priority presence check for a console. This promotes it to the
+# fast lane until polled, but is rate-limited to once per 24 hours per console
+# so dormant consoles cannot be woken to bypass the normal queue.
+@app.route('/api/priority-check/<int:friend_code>/', methods=['POST'])
+@limiter.limit(toggler_limit)
+def request_priority_check(friend_code: int):
+    try:
+        fc = validate_friend_code(friend_code)
+    except FriendCodeValidityError:
+        return 'failure!\nthat is not a real friendCode!'
+    data = request.data.decode('utf-8', 'replace').split(',')
+    if len(data) < 2:
+        return 'failure!\nmalformed request!'
+    token = data[0].strip() or request.cookies.get('token', '')
+    network = name_to_network_type(data[1])
+    try:
+        discord_id = user_from_token(token).id
+    except UserError:
+        return invalid_session_response()
+
+    owned = db.session.scalar(
+        select(DiscordFriends)
+        .where(DiscordFriends.id == discord_id)
+        .where(DiscordFriends.friend_code == fc)
+        .where(DiscordFriends.network == network)
+    )
+    if not owned:
+        return 'failure!\nyou don\'t own this console!'
+
+    friend = db.session.scalar(
+        select(Friend)
+        .where(Friend.friend_code == fc)
+        .where(Friend.network == network)
+    )
+    if not friend:
+        return 'failure!\nthat console is not currently tracked!'
+
+    if friend.priority_check_requested:
+        return 'failure!\na priority check is already requested'
+    cooldown_remaining = priority_check_remaining(friend.last_priority_check, time.time())
+    if cooldown_remaining > 0:
+        if cooldown_remaining >= 3600:
+            hours = max(1, math.ceil(cooldown_remaining / 3600))
+            return f'failure!\ntry again in about {hours} hours'
+        minutes = max(1, math.ceil(cooldown_remaining / 60))
+        return f'failure!\ntry again in about {minutes} minutes'
+    friend.priority_check_requested = True
+    friend.last_priority_check = int(time.time())
+    try:
+        db.session.commit()
+    except Exception:
+        app.logger.exception('priority check request failed for %s on %s', fc, network.lower_name())
+        db.session.rollback()
+        return 'failure!\nwe couldn\'t request a priority check!'
     return 'success!'
 
 
