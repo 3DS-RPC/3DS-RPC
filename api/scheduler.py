@@ -91,22 +91,42 @@ class Plan:
         return not (self.poll or self.add or self.remove)
 
 
-def lane(entry: Entry, now: int, config: Config) -> str:
-    # A pending priority check promotes the console to the fast lane so its
-    # owner gets an immediate presence check instead of waiting out the dormant tier.
-    if entry.priority_check_requested:
-        return "fast"
+def _base_lane(entry: Entry, now: int, config: Config) -> str:
     online = entry.online and now - entry.last_online <= config.online_window
     new = now - entry.account_creation <= config.new_window
     return "fast" if (online or new) else "slow"
+
+
+def _is_dormant_slow(entry: Entry, now: int, config: Config) -> bool:
+    """True for offline consoles quiet beyond warm_window (not fast-lane)."""
+    if _base_lane(entry, now, config) != "slow":
+        return False
+    activity = max(entry.last_online, entry.last_accessed)
+    return activity > 0 and now - activity > config.warm_window
+
+
+def _priority_check_active(entry: Entry, now: int, config: Config) -> bool:
+    """Priority check only promotes dormant consoles, never ordinary slow ones.
+
+    Slow consoles are already checked every slow_interval, so a priority check
+    is reserved for consoles that would otherwise wait out the dormant tier.
+    """
+    return entry.priority_check_requested and _is_dormant_slow(entry, now, config)
+
+
+def lane(entry: Entry, now: int, config: Config) -> str:
+    # A pending priority check promotes only a dormant console to the fast lane
+    # so its owner gets an immediate presence check instead of waiting hours.
+    if _priority_check_active(entry, now, config):
+        return "fast"
+    return _base_lane(entry, now, config)
 
 
 def tier(entry: Entry, now: int, config: Config) -> str:
     """User-facing queue tier: fast, slow (recent), or dormant (long quiet)."""
     if lane(entry, now, config) == "fast":
         return "fast"
-    activity = max(entry.last_online, entry.last_accessed)
-    if activity > 0 and now - activity > config.warm_window:
+    if _is_dormant_slow(entry, now, config):
         return "dormant"
     return "slow"
 
@@ -123,8 +143,8 @@ def interval_for(entry: Entry, lane_name: str, now: int, config: Config) -> int:
 
 
 def is_due(entry: Entry, lane_name: str, now: int, config: Config) -> bool:
-    # A priority check is explicitly due now; the poll result clears the flag.
-    if entry.priority_check_requested:
+    # An eligible priority check is explicitly due now; polling clears the flag.
+    if _priority_check_active(entry, now, config):
         return True
     interval = interval_for(entry, lane_name, now, config)
     return now - entry.last_polled_at >= interval
@@ -132,8 +152,8 @@ def is_due(entry: Entry, lane_name: str, now: int, config: Config) -> bool:
 
 def _sort_key(entry: Entry, lane_name: str, index: int, now: int, config: Config):
     if lane_name == "fast":
-        # Priority-check requests jump ahead of other fast users and are due immediately.
-        priority_check_priority = 0 if entry.priority_check_requested else 1
+        # Eligible priority-check requests jump ahead of other fast users.
+        priority_check_priority = 0 if _priority_check_active(entry, now, config) else 1
         priority = 0 if now - entry.account_creation <= config.new_window else 1
         return (priority_check_priority, priority, entry.last_polled_at, entry.friend_code, index)
 

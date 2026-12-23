@@ -1216,8 +1216,9 @@ def consoles():
         refresh_enabled = refresh_available(result.last_refresh, result.refresh_requested, now) if result else False
         priority_check_pending = bool(result.priority_check_requested) if result else False
         priority_check_cooldown_remaining = priority_check_remaining(result.last_priority_check, now) if result else 0
-        priority_check_enabled = priority_check_available(result.priority_check_requested, result.last_priority_check, now) if result else False
         tier = ''
+        base_tier = ''
+        priority_check_enabled = False
         if result:
             # Reuse the scheduler's own lane/dormant classification so the page
             # can never drift from what the worker will actually schedule.
@@ -1232,6 +1233,15 @@ def consoles():
                 priority_check_requested=priority_check_pending,
             )
             tier = console_tier(tier_entry, int(now), scheduler_config)
+            # Eligibility is checked without the temporary promotion: only
+            # consoles that would otherwise be dormant can request a priority check.
+            tier_entry.priority_check_requested = False
+            base_tier = console_tier(tier_entry, int(now), scheduler_config)
+            priority_check_enabled = (
+                not priority_check_pending
+                and base_tier == 'dormant'
+                and priority_check_available(result.priority_check_requested, result.last_priority_check, now)
+            )
         if not result:
             refresh_text = 'Request Mii Update'
             refresh_subtext = ''
@@ -1270,6 +1280,8 @@ def consoles():
             # Show when the next request becomes available underneath the
             # pending label so the owner still sees the 24-hour cooldown.
             priority_check_subtext = priority_check_cooldown_text
+        elif base_tier != 'dormant':
+            priority_check_text = 'Dormant only'
         elif priority_check_cooldown_remaining > 0:
             priority_check_text = priority_check_cooldown_text
         else:
@@ -1697,9 +1709,9 @@ def refresher(friend_code: int):
     return 'success!'
 
 
-# Request a priority presence check for a console. This promotes it to the
-# fast lane until polled, but is rate-limited to once per 24 hours per console
-# so dormant consoles cannot be woken to bypass the normal queue.
+# Request a priority presence check for a dormant console. This promotes it to
+# the fast lane until polled, but is limited to dormant consoles and rate-
+# limited to once per 24 hours so slow consoles cannot bypass the normal queue.
 @app.route('/api/priority-check/<int:friend_code>/', methods=['POST'])
 @limiter.limit(toggler_limit)
 def request_priority_check(friend_code: int):
@@ -1736,7 +1748,20 @@ def request_priority_check(friend_code: int):
 
     if friend.priority_check_requested:
         return 'failure!\na priority check is already requested'
-    cooldown_remaining = priority_check_remaining(friend.last_priority_check, time.time())
+    now = time.time()
+    tier_entry = SchedulerEntry(
+        friend_code=friend.friend_code,
+        pid=0,
+        online=bool(friend.online),
+        last_online=int(friend.last_online or 0),
+        account_creation=int(friend.account_creation or 0),
+        refresh_requested=bool(friend.refresh_requested),
+        last_accessed=int(friend.last_accessed or 0),
+        priority_check_requested=False,
+    )
+    if console_tier(tier_entry, int(now), SchedulerConfig.from_env()) != 'dormant':
+        return 'failure!\npriority checks are only available for dormant consoles'
+    cooldown_remaining = priority_check_remaining(friend.last_priority_check, now)
     if cooldown_remaining > 0:
         if cooldown_remaining >= 3600:
             hours = max(1, math.ceil(cooldown_remaining / 3600))
@@ -1744,7 +1769,7 @@ def request_priority_check(friend_code: int):
         minutes = max(1, math.ceil(cooldown_remaining / 60))
         return f'failure!\ntry again in about {minutes} minutes'
     friend.priority_check_requested = True
-    friend.last_priority_check = int(time.time())
+    friend.last_priority_check = int(now)
     try:
         db.session.commit()
     except Exception:

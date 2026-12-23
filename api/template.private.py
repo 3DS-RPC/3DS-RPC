@@ -66,7 +66,7 @@ SCHEDULER_ONLINE_WINDOW: int = 30 * 60     # last_online recency treated as onli
 SCHEDULER_WARM_WINDOW: int = 3 * 24 * 60 * 60  # activity cutoff before dormant tier
 SCHEDULER_SLOW_STARVATION_LIMIT: int = 24 * 60 * 60  # overdue slow priority cutoff
 REFRESH_COOLDOWN_SECONDS: int = 4 * 60 * 60          # manual Mii/profile refresh cooldown
-PRIORITY_CHECK_COOLDOWN_SECONDS: int = 24 * 60 * 60  # manual priority presence check cooldown
+PRIORITY_CHECK_COOLDOWN_SECONDS: int = 24 * 60 * 60  # manual dormant-console priority check cooldown
 PROFILE_RETRY_COOLDOWN_SECONDS: int = 30 * 60        # retry delay after profile scrape failure
 FRIEND_OP_RETRY_COOLDOWN: int = 10 * 60              # quarantine delay after friend op failure
 
