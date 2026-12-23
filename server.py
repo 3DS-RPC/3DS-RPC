@@ -56,7 +56,7 @@ from api.settings import (
     refresh_available,
     refresh_remaining,
 )
-from api.util import ProgressBar, build_title_indexes, getTitle
+from api.util import ProgressBar, build_title_indexes, getTitle, normalize_title_name
 from database import (
     Base,
     Config,
@@ -345,51 +345,17 @@ def cache_titles(fetch: bool = True) -> bool:
 
     bar.end() # End the progress bar
 
-    # We now have an array of dictionaries in the following structure:
-    # {
-    #   "eshop": {
-    #     "contents": {
-    #       "content": [ ... ],
-    #     }
-    #   }
-    # }
-    #
-    # TODO(spotlightishere): Normalize this.
-    for page_index, eshop_page in enumerate(title_database):
-        all_page_titles = eshop_page["eshop"]["contents"]["content"]
-        for title_index, title in enumerate(all_page_titles):
+    # Normalize every title name: many eShop/3dsdb names contain embedded
+    # newlines or "<br>" markup, and not all of them include a "<br>" tag.
+    for eshop_page in title_database:
+        for title in eshop_page["eshop"]["contents"]["content"]:
             shop_title = title["title"]
-            title_name = shop_title["name"]
+            if "name" in shop_title:
+                shop_title["name"] = normalize_title_name(shop_title["name"])
 
-            if "<br>" not in title_name:
-                continue
-
-            # Occasionally, some titles will contain a newline
-            # alongside the HTML element "<br>".
-            #
-            # First, remove our newline.
-            fixed_title_name = title_name.replace("\n", "")
-            # Replace a leading space, newline, and <br> with a single space.
-            fixed_title_name = fixed_title_name.replace(" <br>", " ")
-            # A <br> with a following newline must similarly be a space.
-            fixed_title_name = fixed_title_name.replace("<br>", " ")
-            # # If we now have double spaces, normalize this.
-            fixed_title_name = fixed_title_name.replace("  ", " ")
-
-            title_database[page_index]["eshop"]["contents"]["content"][title_index]["title"]["name"] = fixed_title_name
-
-    # Next, we do the same for the reverse.
-    for entry_index, title_entry in enumerate(titles_to_uid):
-        title_name = title_entry["Name"]
-        if "<br>" not in title_name:
-            continue
-
-        # Do the same as the above.
-        fixed_title_name = title_name.replace("\n", "")
-        fixed_title_name = fixed_title_name.replace(" <br>", " ")
-        fixed_title_name = fixed_title_name.replace("<br>", " ")
-        fixed_title_name = fixed_title_name.replace("  ", " ")
-        titles_to_uid[entry_index]["Name"] = fixed_title_name
+    for title_entry in titles_to_uid:
+        if "Name" in title_entry:
+            title_entry["Name"] = normalize_title_name(title_entry["Name"])
 
     # Save databases to file
     with open(database_path, 'wb') as file:

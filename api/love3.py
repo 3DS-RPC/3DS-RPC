@@ -15,6 +15,30 @@ from Cryptodome.Cipher import AES
 from PIL import Image
 
 
+def normalize_title_id(title_id) -> str:
+	"""Normalize decimal/hex/prefixed Title IDs to 16-char uppercase hex."""
+	if isinstance(title_id, bool) or title_id is None:
+		return '0' * 16
+	if isinstance(title_id, int):
+		value = title_id
+	else:
+		text = str(title_id).strip()
+		if not text:
+			return '0' * 16
+		try:
+			is_hex = (
+				text.lower().startswith('0x')
+				or any(char in 'abcdefABCDEF' for char in text)
+				or (len(text) == 16 and text.startswith('0'))
+			)
+			value = int(text, 16 if is_hex else 10)
+		except ValueError:
+			return '0' * 16
+	if value < 0 or value > 0xFFFFFFFFFFFFFFFF:
+		return '0' * 16
+	return f'{value:016X}'
+
+
 def getTitleData(titleID:hex):
 	# Nintendo's legacy CDN certificates are rejected by modern OpenSSL, so
 	# these requests cannot be verified. The URL is a fixed Nintendo host.
@@ -42,15 +66,9 @@ def getTitleData(titleID:hex):
 	return decipher.decrypt(data[2:])
 
 def getTitleInfo(titleID:hex):
-	titleID = str(titleID)
-	try:
-		int(titleID, 16) # Errors if not HEX
-	except ValueError:
+	titleID = normalize_title_id(titleID)
+	if titleID == ''.zfill(16):
 		return None
-	if isinstance(titleID, str):
-		titleID = hex(int(titleID)).replace('0x', '')
-
-	titleID = titleID.zfill(16).upper()
 
 	if os.path.isfile('cache/homebrew' + titleID + '.txt'):
 		return None

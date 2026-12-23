@@ -52,6 +52,14 @@ class ProgressBar: # Written with help from https://stackoverflow.com/a/3160819/
                 time.sleep(0.2)
         sys.stdout.write(']\n')
 
+def normalize_title_name(name: str) -> str:
+    """Collapse embedded line breaks and HTML breaks in a title name."""
+    if not name:
+        return name
+    name = name.replace('\r', ' ').replace('\n', ' ').replace('<br>', ' ')
+    return ' '.join(name.split())
+
+
 # Build lookup tables once so per-request title rendering stays O(1).
 def build_title_indexes(titlesToUID, titleDatabase):
     uid_index = {entry['TitleID']: entry['UID'] for entry in titlesToUID}
@@ -67,7 +75,7 @@ def getTitle(titleID, titlesToUID, titleDatabase, uid_index = None, title_index 
     _pass = None
 
     uid = None
-    tid = hex(int(titleID))[2:].zfill(16).upper()
+    tid = normalize_title_id(titleID)
     _template = {
         'name': 'Unknown 3DS App',
         'icon_url': '',
@@ -121,7 +129,7 @@ def getTitle(titleID, titlesToUID, titleDatabase, uid_index = None, title_index 
             game[key] = value
 
     if game == _template:
-        response = getTitleInfo(titleID)
+        response = getTitleInfo(tid)
         if response:
             game['name'] = response['short']
             game['publisher']['name'] = response['publisher']
@@ -131,6 +139,8 @@ def getTitle(titleID, titlesToUID, titleDatabase, uid_index = None, title_index 
     # Support browsers' security stuff
     game['icon_url'] = game['icon_url'].replace('https://kanzashi-ctr.cdn.nintendo.net/i/', '/cdn/i/')
     game['banner_url'] = game['banner_url'].replace('https://kanzashi-ctr.cdn.nintendo.net/i/', '/cdn/i/')
+    if isinstance(game.get('name'), str):
+        game['name'] = normalize_title_name(game['name'])
 
     return game
 
