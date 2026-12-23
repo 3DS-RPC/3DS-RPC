@@ -54,17 +54,18 @@ PRETENDO_FRIEND_BATCH_SIZE:int = 5
 # These are defaults shared by the web server and worker; matching environment
 # variables can also override each one. Tune queue windows and cooldowns here
 # instead of hunting through server.py, scheduler.py, and worker modules.
-SCHEDULER_WINDOW: int = 100                 # total remote friend window
-SCHEDULER_FAST_SLOTS: int = 90             # slots reserved for fast/priority consoles
-SCHEDULER_LOOP_DELAY: int = 2              # seconds between worker loops
-SCHEDULER_STARTUP_DELAY: int = 2           # initial comment-update pause
-SCHEDULER_FAST_INTERVAL: int = 2 * 60      # online/new/priority-checked consoles
-SCHEDULER_SLOW_INTERVAL: int = 30 * 60     # recently active offline consoles
-SCHEDULER_SLOW_DORMANT_INTERVAL: int = 3 * 60 * 60  # consoles quiet beyond warm window
-SCHEDULER_NEW_WINDOW: int = 30 * 60        # account age treated as "new"
-SCHEDULER_ONLINE_WINDOW: int = 30 * 60     # last_online recency treated as online
-SCHEDULER_WARM_WINDOW: int = 3 * 24 * 60 * 60  # activity cutoff before dormant tier
+SCHEDULER_WINDOW: int = 100                          # total remote friend window
+SCHEDULER_FAST_SLOTS: int = 90                       # slots reserved for fast/priority consoles
+SCHEDULER_LOOP_DELAY: int = 2                        # seconds between worker loops
+SCHEDULER_STARTUP_DELAY: int = 2                     # initial comment-update pause
+SCHEDULER_FAST_INTERVAL: int = 2 * 60                # online/new/priority-checked consoles
+SCHEDULER_SLOW_INTERVAL: int = 30 * 60               # recently active offline consoles
+SCHEDULER_SLOW_DORMANT_INTERVAL: int = 3 * 60 * 60   # consoles quiet beyond warm window
+SCHEDULER_NEW_WINDOW: int = 30 * 60                  # account age treated as "new"
+SCHEDULER_ONLINE_WINDOW: int = 30 * 60               # last_online recency treated as online
+SCHEDULER_WARM_WINDOW: int = 3 * 24 * 60 * 60        # activity cutoff before dormant tier
 SCHEDULER_SLOW_STARVATION_LIMIT: int = 24 * 60 * 60  # overdue slow priority cutoff
+PRESENCE_STALE_SECONDS: int = 10 * 60                # clear Discord status when presence is unconfirmed
 REFRESH_COOLDOWN_SECONDS: int = 4 * 60 * 60          # manual Mii/profile refresh cooldown
 PRIORITY_CHECK_COOLDOWN_SECONDS: int = 24 * 60 * 60  # manual dormant-console priority check cooldown
 PROFILE_RETRY_COOLDOWN_SECONDS: int = 30 * 60        # retry delay after profile scrape failure

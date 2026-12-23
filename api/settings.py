@@ -91,6 +91,10 @@ SCHEDULER_ONLINE_WINDOW = setting_int("SCHEDULER_ONLINE_WINDOW", 30 * 60)
 SCHEDULER_WARM_WINDOW = setting_int("SCHEDULER_WARM_WINDOW", 3 * 24 * 60 * 60)
 SCHEDULER_SLOW_STARVATION_LIMIT = setting_int("SCHEDULER_SLOW_STARVATION_LIMIT", 24 * 60 * 60)
 
+# Duration a displayed Discord status is trusted without a fresh online
+# confirmation from the worker (queue starvation, backend outage, etc.).
+PRESENCE_STALE_SECONDS = setting_int("PRESENCE_STALE_SECONDS", 10 * 60)
+
 # User-facing cooldowns and retry delays.
 REFRESH_COOLDOWN_SECONDS = setting_int("REFRESH_COOLDOWN_SECONDS", 4 * 60 * 60)
 PRIORITY_CHECK_COOLDOWN_SECONDS = setting_int("PRIORITY_CHECK_COOLDOWN_SECONDS", 24 * 60 * 60)

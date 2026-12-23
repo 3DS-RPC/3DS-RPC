@@ -1,6 +1,8 @@
 import json
 import logging
 import pickle
+import time
+from collections import defaultdict
 from dataclasses import dataclass
 from functools import cache
 from urllib.parse import urlparse
@@ -13,6 +15,7 @@ from sqlalchemy.orm import Session
 from api.love2 import *
 from api.networks import NetworkType
 from api.private import CLIENT_ID, CLIENT_SECRET, HOST
+from api.settings import PRESENCE_STALE_SECONDS
 from database import Discord as DiscordTable
 from database import DiscordFriends, Friend, get_db_url
 
@@ -35,8 +38,58 @@ logging.basicConfig(level=logging.INFO)
 # failing aren't hammered with requests on every single loop pass.
 _last_reset_attempts: dict = {}
 
+# Last presence payload successfully pushed, keyed by Discord user id. This lets
+# a changed 3DS presence be sent immediately while unchanged sessions are only
+# refreshed at PRESENCE_MIN_INTERVAL.
+_last_presence_states: dict[int, tuple[tuple, float]] = {}
+
 # Reused HTTP session for Discord API calls.
 http = requests.Session()
+
+
+def _presence_is_fresh_online(friend_data, now: float) -> bool:
+	"""True when the worker has confirmed this console online recently."""
+	if not friend_data.online:
+		return False
+	last_online = int(friend_data.last_online or 0)
+	if last_online <= 0:
+		return True
+	return now - last_online <= PRESENCE_STALE_SECONDS
+
+
+def _presence_signature(discord_friend, discord_user, friend_data) -> tuple:
+	"""Values that change what Discord should display for this console."""
+	return (
+		discord_friend.friend_code,
+		discord_friend.network,
+		bool(friend_data.online),
+		friend_data.title_id,
+		friend_data.game_description,
+		friend_data.username,
+		friend_data.mii,
+		discord_user.show_profile_button,
+		discord_user.show_small_image,
+	)
+
+
+def _can_attempt_reset(user, now: float) -> bool:
+	"""Quiet pre-check so the loop doesn't log rate-limit/cooldown spam."""
+	if now - (user.last_accessed or 0) <= MANUAL_RATE_LIMIT:
+		return False
+	last_attempt = _last_reset_attempts.get(user.id)
+	return last_attempt is None or now - last_attempt >= RESET_RETRY_COOLDOWN
+
+
+def _choose_console_row(rows, now: float):
+	"""Pick the best eligible console if legacy data has more than one active."""
+	return max(
+		rows,
+		key=lambda row: (
+			_presence_is_fresh_online(row[2], now),
+			int(row[2].last_online or 0),
+			int(row[2].last_updated or 0),
+		),
+	)
 
 
 def _retry_after_seconds(response) -> float:
@@ -221,58 +274,71 @@ class APIClient:
 			if isinstance(activity_data[key_name], str) and len(activity_data[key_name]) > 128:
 				activity_data[key_name] = activity_data[key_name][:128]
 
+		had_token = bool(self.current_user.rpc_session_token)
 		data = {'activities': [activity_data]}
-		if self.current_user.rpc_session_token:
+		if had_token:
 			data['token'] = self.current_user.rpc_session_token
 
 		r = discord_post(f'{API_ENDPOINT}/users/@me/headless-sessions', self.current_user.bearer_token, data)
+		if had_token and r.status_code in (400, 404):
+			# The stored headless session expired or was invalidated. Drop it and
+			# create a fresh session instead of failing forever with the stale token.
+			log.info('[STALE SESSION] Creating new headless session for %s', self.current_user.id)
+			DiscordSession().retire(self.current_user.refresh_token)
+			data.pop('token', None)
+			r = discord_post(f'{API_ENDPOINT}/users/@me/headless-sessions', self.current_user.bearer_token, data)
 		r.raise_for_status()
 
 		response = r.json()
 		DiscordSession().create(self.current_user.refresh_token, response['token'])
+		return True
 
 
 	def reset_presence(self):
-		if not self.current_user.rpc_session_token:
-			log.info('[NO SESSION TO RESET] %s', self.current_user.id)
+		user_id = self.current_user.id
+		refresh_token = self.current_user.refresh_token
+		session_token = self.current_user.rpc_session_token
+		if not session_token:
+			log.info('[NO SESSION TO RESET] %s', user_id)
 			return False
-		if time.time() - self.current_user.last_accessed <= MANUAL_RATE_LIMIT:
-			log.info('[MANUAL RATE LIMITED] %s', self.current_user.id)
+		now = time.time()
+		if now - self.current_user.last_accessed <= MANUAL_RATE_LIMIT:
+			log.info('[MANUAL RATE LIMITED] %s', user_id)
 			return False
+		last_attempt = _last_reset_attempts.get(user_id)
+		if last_attempt is not None and now - last_attempt < RESET_RETRY_COOLDOWN:
+			log.info('[RESET COOLDOWN] %s', user_id)
+			return False
+		_last_reset_attempts[user_id] = now
+
+		def finish():
+			DiscordSession().retire(refresh_token)
+			_last_reset_attempts.pop(user_id, None)
+			_last_presence_states.pop(user_id, None)
+			return True
 
 		# Discord doesn't always properly terminate activity sessions anymore,
 		# so we explicitly clear them first to avoid ghost/stuck presence before disconnecting
 		data = {
 			'activities': [],
-			'token': self.current_user.rpc_session_token,
+			'token': session_token,
 		}
 		r = discord_post(f'{API_ENDPOINT}/users/@me/headless-sessions', self.current_user.bearer_token, data)
-
-		try:
-			r.raise_for_status()
-		except HTTPError as e:
-			# If we encounter 400, we assume that this session has already expired.
-			# Let's go ahead and reset the session anyway.
-			if e.response.status_code == 400:
-				DiscordSession().retire(self.current_user.refresh_token)
-			else:
-				raise
+		if r.status_code in (400, 404):
+			# Session already expired; make sure the stale token is cleared too.
+			return finish()
+		r.raise_for_status()
 
 		# Then delete the session
 		data = {
-			'token': self.current_user.rpc_session_token,
+			'token': session_token,
 		}
 		r = discord_post(f'{API_ENDPOINT}/users/@me/headless-sessions/delete', self.current_user.bearer_token, data)
-
-		try:
-			r.raise_for_status()
-		except HTTPError as e:
-			# If we encounter 400, we assume that this session has already expired.
-			# Let's go ahead and reset the session anyway.
-			if e.response.status_code == 400:
-				DiscordSession().retire(self.current_user.refresh_token)
-			else:
-				raise
+		if r.status_code in (400, 404):
+			# The clear worked but Discord no longer knows the session; retire it.
+			return finish()
+		r.raise_for_status()
+		return finish()
 
 
 	def refresh_bearer(self):
@@ -336,32 +402,6 @@ def run_loop_pass():
 			else:
 				log.warning('[REFRESH FAILURE] %s', e)
 
-	# Inactive users have removed our bot: the backend removed them
-	# from both `friends` and `discord_friends`, but they still
-	# have an account (i.e. they exist with credentials in `discord`).
-	#
-	# Find these users with ongoing sessions and reset their presence.
-	inactive_query = (
-		select(DiscordTable)
-			.outerjoin(DiscordFriends, DiscordFriends.id == DiscordTable.id)
-			.filter(DiscordFriends.id == None)
-			.filter(DiscordTable.rpc_session_token != None)
-	)
-	inactive_users = session.scalars(inactive_query).all()
-
-	if len(inactive_users) > 0:
-		log.info('[INACTIVES] Handling %s', len(inactive_users))
-
-	for inactive_user in inactive_users:
-		api_client = APIClient(inactive_user)
-		try:
-			log.info('[INACTIVES] Resetting %s', inactive_user.id)
-			api_client.reset_presence()
-		except HTTPError as e:
-			log.warning('[INACTIVE RESET FAILURE] %s', e)
-			# api_client.delete_discord_user()
-
-	# Finally, we'll refresh presences for all remaining users.
 	# Fetch active Discord connections together with their account and friend
 	# rows in a single query instead of issuing per-friend SELECTs (N+1).
 	discord_rows = session.execute(
@@ -378,30 +418,72 @@ def run_loop_pass():
 			.where(DiscordTable.rpc_enabled)
 	).all()
 
-	if len(discord_rows) < 1:
+	rows_by_user = defaultdict(list)
+	for row in discord_rows:
+		rows_by_user[row[1].id].append(row)
+
+	# Any account with a live RPC session but no eligible console (RPC disabled,
+	# all consoles inactive, or the friend row was purged) must have its status
+	# cleared. Otherwise a disabled/deleted console leaves Discord stuck showing
+	# the last game forever.
+	session_users = session.scalars(
+		select(DiscordTable).where(DiscordTable.rpc_session_token.is_not(None))
+	).all()
+	inactive_users = [user for user in session_users if user.id not in rows_by_user]
+	if inactive_users:
+		log.info('[INACTIVES] Handling %s', len(inactive_users))
+	for inactive_user in inactive_users:
+		if not _can_attempt_reset(inactive_user, time.time()):
+			continue
+		api_client = APIClient(inactive_user)
+		try:
+			log.info('[INACTIVES] Resetting %s', inactive_user.id)
+			api_client.reset_presence()
+		except Exception as e:
+			log.warning('[INACTIVE RESET FAILURE] %s', e)
+			# api_client.delete_discord_user()
+
+	if not rows_by_user:
 		time.sleep(LOOP_INTERVAL)
 		return
 
-	for discord_friend, discord_user, friend_data in discord_rows:
-		# If we've updated this user within the past minute, there's no need to update again.
-		if time.time() - discord_user.last_accessed < PRESENCE_MIN_INTERVAL:
-			continue
+	active_ids = set(rows_by_user)
+	for stale_id in list(_last_presence_states):
+		if stale_id not in active_ids:
+			_last_presence_states.pop(stale_id, None)
 
+	now = time.time()
+	for user_id, rows in rows_by_user.items():
+		discord_friend, discord_user, friend_data = _choose_console_row(rows, now)
 		api_client = APIClient(discord_user)
 
-		if not friend_data.online:
-			# If the user is offline, and they lack an RPC session,
-			# there's nothing for us to do.
+		if not _presence_is_fresh_online(friend_data, now):
+			# If the user is offline (or the worker stopped confirming their
+			# online presence), there's no session to reset when we never
+			# created one.
 			if not discord_user.rpc_session_token:
+				_last_presence_states.pop(user_id, None)
 				continue
 
-			# Remove our presence for this now-offline user.
+			# Remove our presence for this now-offline/stale user.
+			if not _can_attempt_reset(discord_user, time.time()):
+				continue
 			try:
-				log.info('[FRIENDS] Resetting presence for %s on %s', friend_data.friend_code, friend_data.network.lower_name())
+				reason = 'offline' if not friend_data.online else 'stale presence'
+				log.info('[FRIENDS] Resetting presence (%s) for %s on %s', reason, friend_data.friend_code, friend_data.network.lower_name())
 				api_client.reset_presence()
-			except HTTPError as e:
+			except Exception as e:
 				log.warning('[FRIEND RESET FAILURE] %s', e)
 				# api_client.delete_discord_user()
+			continue
+
+		signature = _presence_signature(discord_friend, discord_user, friend_data)
+		last_state = _last_presence_states.get(user_id)
+		changed = last_state is None or last_state[0] != signature
+		# React to a changed 3DS presence as soon as Discord's per-user API
+		# throttle allows, while only refreshing unchanged sessions periodically.
+		elapsed = now - (discord_user.last_accessed or 0)
+		if elapsed <= (MANUAL_RATE_LIMIT if changed else PRESENCE_MIN_INTERVAL):
 			continue
 
 		log.info('[FRIENDS] Creating RPC for Discord ID %s - %s on %s]', discord_friend.id, discord_friend.friend_code, discord_friend.network.lower_name())
@@ -410,11 +492,11 @@ def run_loop_pass():
 		except FriendCodeValidityError as e:
 			log.warning('[FRIENDS] Skipping invalid friend code %s on %s: %s', friend_data.friend_code, friend_data.network.lower_name(), e)
 			continue
-		mii = friend_data.mii
-		if mii:
-			mii = MiiData().mii_studio_url(mii)
 
 		try:
+			mii = friend_data.mii
+			if mii:
+				mii = MiiData().mii_studio_url(mii)
 			friend_code = str(principal_id_to_friend_code(principal_id)).zfill(12)
 			title_data = cached_get_title(friend_data.title_id)
 
@@ -427,8 +509,10 @@ def run_loop_pass():
 				mii_urls=mii
 			)
 
-			api_client.update_presence(discord_user_data, discord_friend.network)
-		except HTTPError as e:
+			updated = api_client.update_presence(discord_user_data, discord_friend.network)
+			if updated:
+				_last_presence_states[user_id] = (signature, time.time())
+		except Exception as e:
 			log.warning('[FRIEND PRESENCE FAILURE] %s', e)
 			# api_client.delete_discord_user()
 
