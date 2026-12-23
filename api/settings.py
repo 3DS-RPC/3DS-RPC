@@ -50,65 +50,52 @@ PRESENCE_SECONDS = 60
 # One persistent-info or Mii batch.
 PROFILE_BATCH_SECONDS = 60
 
-def private_int(name: str, default: int, minimum: int | None = 0) -> int:
-    """Reads an optional timing override from api/private.py with a fallback."""
-    value = getattr(_private, name, default) if _private is not None else default
+def _resolve_setting(name: str, default, cast, minimum):
+    """Resolve one tunable: environment > api/private.py > default."""
+    raw_env = os.environ.get(name)
+    if raw_env is not None and raw_env.strip():
+        value = raw_env
+    elif _private is not None and hasattr(_private, name):
+        value = getattr(_private, name)
+    else:
+        return default if minimum is None else max(minimum, default)
     try:
-        value = int(value)
-    except (TypeError, ValueError):
-        value = default
-    return max(minimum, value) if minimum is not None else value
+        value = cast(value)
+    except (TypeError, ValueError) as exc:
+        label = 'integer' if cast is int else 'number'
+        raise ValueError(f'{name} must be a {label}, got {value!r}') from exc
+    return value if minimum is None else max(minimum, value)
 
 
-def private_float(name: str, default: float, minimum: float | None = 0.0) -> float:
-    value = getattr(_private, name, default) if _private is not None else default
-    try:
-        value = float(value)
-    except (TypeError, ValueError):
-        value = default
-    return max(minimum, value) if minimum is not None else value
+def setting_int(name: str, default: int, minimum: int | None = 0) -> int:
+    """Integer setting overridable by env or api/private.py."""
+    return _resolve_setting(name, default, int, minimum)
 
 
-# All tunable queue/cooldown durations live here (and can be overridden from
-# api/private.py or matching environment variables). Keeping the defaults in
-# one place avoids editing server.py, scheduler.py, and worker modules in sync.
-SCHEDULER_LOOP_DELAY = env_float("SCHEDULER_LOOP_DELAY", private_float("SCHEDULER_LOOP_DELAY", 2.0), 0.2)
-SCHEDULER_STARTUP_DELAY = env_float("SCHEDULER_STARTUP_DELAY", private_float("SCHEDULER_STARTUP_DELAY", 2.0), 0.0)
-SCHEDULER_FAST_INTERVAL = env_int("SCHEDULER_FAST_INTERVAL", private_int("SCHEDULER_FAST_INTERVAL", 2 * 60), 0)
-SCHEDULER_SLOW_INTERVAL = env_int("SCHEDULER_SLOW_INTERVAL", private_int("SCHEDULER_SLOW_INTERVAL", 30 * 60), 0)
-SCHEDULER_SLOW_DORMANT_INTERVAL = env_int("SCHEDULER_SLOW_DORMANT_INTERVAL", private_int("SCHEDULER_SLOW_DORMANT_INTERVAL", 3 * 60 * 60), 0)
-SCHEDULER_NEW_WINDOW = env_int("SCHEDULER_NEW_WINDOW", private_int("SCHEDULER_NEW_WINDOW", 30 * 60), 0)
-SCHEDULER_ONLINE_WINDOW = env_int("SCHEDULER_ONLINE_WINDOW", private_int("SCHEDULER_ONLINE_WINDOW", 30 * 60), 0)
-SCHEDULER_WARM_WINDOW = env_int("SCHEDULER_WARM_WINDOW", private_int("SCHEDULER_WARM_WINDOW", 3 * 24 * 60 * 60), 0)
-SCHEDULER_SLOW_STARVATION_LIMIT = env_int("SCHEDULER_SLOW_STARVATION_LIMIT", private_int("SCHEDULER_SLOW_STARVATION_LIMIT", 24 * 60 * 60), 0)
+def setting_float(name: str, default: float, minimum: float | None = 0.0) -> float:
+    """Float setting overridable by env or api/private.py."""
+    return _resolve_setting(name, default, float, minimum)
 
-# How long a console must wait between manual Mii/profile refreshes.
-REFRESH_COOLDOWN_SECONDS = env_int(
-    "REFRESH_COOLDOWN_SECONDS",
-    private_int("REFRESH_COOLDOWN_SECONDS", 4 * 60 * 60),
-    0,
-)
 
-# How long a console must wait between manual "Request Priority Check"
-# requests that force an immediate presence poll (even in the dormant tier).
-PRIORITY_CHECK_COOLDOWN_SECONDS = env_int(
-    "PRIORITY_CHECK_COOLDOWN_SECONDS",
-    private_int("PRIORITY_CHECK_COOLDOWN_SECONDS", 24 * 60 * 60),
-    0,
-)
+# Queue sizing, worker cadence, and polling windows. Each value can be set in
+# api/private.py or the environment under the same name; env wins.
+SCHEDULER_WINDOW = setting_int("SCHEDULER_WINDOW", 100, minimum=1)
+SCHEDULER_FAST_SLOTS = setting_int("SCHEDULER_FAST_SLOTS", 90)
+SCHEDULER_LOOP_DELAY = setting_float("SCHEDULER_LOOP_DELAY", 2.0, minimum=0.2)
+SCHEDULER_STARTUP_DELAY = setting_float("SCHEDULER_STARTUP_DELAY", 2.0, minimum=0.0)
+SCHEDULER_FAST_INTERVAL = setting_int("SCHEDULER_FAST_INTERVAL", 2 * 60)
+SCHEDULER_SLOW_INTERVAL = setting_int("SCHEDULER_SLOW_INTERVAL", 30 * 60)
+SCHEDULER_SLOW_DORMANT_INTERVAL = setting_int("SCHEDULER_SLOW_DORMANT_INTERVAL", 3 * 60 * 60)
+SCHEDULER_NEW_WINDOW = setting_int("SCHEDULER_NEW_WINDOW", 30 * 60)
+SCHEDULER_ONLINE_WINDOW = setting_int("SCHEDULER_ONLINE_WINDOW", 30 * 60)
+SCHEDULER_WARM_WINDOW = setting_int("SCHEDULER_WARM_WINDOW", 3 * 24 * 60 * 60)
+SCHEDULER_SLOW_STARVATION_LIMIT = setting_int("SCHEDULER_SLOW_STARVATION_LIMIT", 24 * 60 * 60)
 
-# Retry delay after a failed profile scrape and after a failed Pretendo
-# friend add/remove for one console.
-PROFILE_RETRY_COOLDOWN_SECONDS = env_int(
-    "PROFILE_RETRY_COOLDOWN_SECONDS",
-    private_int("PROFILE_RETRY_COOLDOWN_SECONDS", 30 * 60),
-    0,
-)
-FRIEND_OP_RETRY_COOLDOWN = env_float(
-    "FRIEND_OP_RETRY_COOLDOWN",
-    private_float("FRIEND_OP_RETRY_COOLDOWN", 10 * 60),
-    0.0,
-)
+# User-facing cooldowns and retry delays.
+REFRESH_COOLDOWN_SECONDS = setting_int("REFRESH_COOLDOWN_SECONDS", 4 * 60 * 60)
+PRIORITY_CHECK_COOLDOWN_SECONDS = setting_int("PRIORITY_CHECK_COOLDOWN_SECONDS", 24 * 60 * 60)
+PROFILE_RETRY_COOLDOWN_SECONDS = setting_int("PROFILE_RETRY_COOLDOWN_SECONDS", 30 * 60)
+FRIEND_OP_RETRY_COOLDOWN = setting_float("FRIEND_OP_RETRY_COOLDOWN", 10 * 60)
 
 
 def refresh_available(last_refresh: int, refresh_requested: bool, now: float) -> bool:

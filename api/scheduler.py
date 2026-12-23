@@ -10,13 +10,14 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from api.love import FriendCodeValidityError, friend_code_to_principal_id
 from api.settings import (
     SCHEDULER_FAST_INTERVAL,
+    SCHEDULER_FAST_SLOTS,
     SCHEDULER_NEW_WINDOW,
     SCHEDULER_ONLINE_WINDOW,
     SCHEDULER_SLOW_DORMANT_INTERVAL,
     SCHEDULER_SLOW_INTERVAL,
     SCHEDULER_SLOW_STARVATION_LIMIT,
     SCHEDULER_WARM_WINDOW,
-    env_int,
+    SCHEDULER_WINDOW,
 )
 from database import DiscordFriends, Friend, FriendSchedule, RemoteWindow
 
@@ -25,8 +26,8 @@ DEFAULT_MISS_LIMIT = 10
 
 @dataclass
 class Config:
-    window: int = 100
-    fast_slots: int = 90
+    window: int = SCHEDULER_WINDOW
+    fast_slots: int = SCHEDULER_FAST_SLOTS
     fast_interval: int = SCHEDULER_FAST_INTERVAL
     slow_interval: int = SCHEDULER_SLOW_INTERVAL
     # Offline consoles with no recent presence/access are polled less often.
@@ -48,18 +49,12 @@ class Config:
 
     @classmethod
     def from_env(cls) -> "Config":
-        """Reads scheduler overrides from the environment."""
-        config = cls(
-            window=env_int("SCHEDULER_WINDOW", cls.window),
-            fast_slots=env_int("SCHEDULER_FAST_SLOTS", cls.fast_slots),
-            fast_interval=env_int("SCHEDULER_FAST_INTERVAL", cls.fast_interval, 0),
-            slow_interval=env_int("SCHEDULER_SLOW_INTERVAL", cls.slow_interval, 0),
-            slow_dormant_interval=env_int("SCHEDULER_SLOW_DORMANT_INTERVAL", cls.slow_dormant_interval, 0),
-            new_window=env_int("SCHEDULER_NEW_WINDOW", cls.new_window, 0),
-            online_window=env_int("SCHEDULER_ONLINE_WINDOW", cls.online_window, 0),
-            warm_window=env_int("SCHEDULER_WARM_WINDOW", cls.warm_window, 0),
-            slow_starvation_limit=env_int("SCHEDULER_SLOW_STARVATION_LIMIT", cls.slow_starvation_limit, 0),
-        )
+        """Returns the loaded config with the slow-interval clamps applied.
+
+        Environment/private.py overrides are resolved once in api.settings so
+        this class does not re-read the same variables field by field.
+        """
+        config = cls()
         config.slow_interval = max(config.slow_interval, config.fast_interval)
         config.slow_dormant_interval = max(config.slow_dormant_interval, config.slow_interval)
         return config

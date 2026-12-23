@@ -54,6 +54,8 @@ PRETENDO_FRIEND_BATCH_SIZE:int = 5
 # These are defaults shared by the web server and worker; matching environment
 # variables can also override each one. Tune queue windows and cooldowns here
 # instead of hunting through server.py, scheduler.py, and worker modules.
+SCHEDULER_WINDOW: int = 100                 # total remote friend window
+SCHEDULER_FAST_SLOTS: int = 90             # slots reserved for fast/priority consoles
 SCHEDULER_LOOP_DELAY: int = 2              # seconds between worker loops
 SCHEDULER_STARTUP_DELAY: int = 2           # initial comment-update pause
 SCHEDULER_FAST_INTERVAL: int = 2 * 60      # online/new/priority-checked consoles

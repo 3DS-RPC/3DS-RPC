@@ -9,7 +9,6 @@ from api.settings import (
     FRIEND_OP_RETRY_COOLDOWN,
     SCHEDULER_LOOP_DELAY,
     SCHEDULER_STARTUP_DELAY,
-    env_float,
     env_int,
 )
 from worker.failures import Backoff
@@ -49,9 +48,9 @@ class WorkerConfig:
 
     @classmethod
     def from_env(cls) -> WorkerConfig:
+        # Timing defaults already include env/private.py overrides via
+        # api.settings; only batch sizing and sub-configs still need loading.
         return cls(
-            loop_delay=env_float("SCHEDULER_LOOP_DELAY", SCHEDULER_LOOP_DELAY, 0.2),
-            startup_delay=env_float("SCHEDULER_STARTUP_DELAY", SCHEDULER_STARTUP_DELAY, 0.0),
             # Pretendo friend add/remove operations are batched separately from
             # Nintendo's sync RPC; this is the batch width sent concurrently.
             friend_batch_size=env_int(
@@ -59,7 +58,6 @@ class WorkerConfig:
                 env_int("FRIEND_OP_BATCH_SIZE", _configured_batch_size(), 1),
                 1,
             ),
-            friend_op_retry_cooldown=env_float("FRIEND_OP_RETRY_COOLDOWN", FRIEND_OP_RETRY_COOLDOWN, 0.0),
             friend_ops_per_cycle=env_int("FRIEND_OP_MAX_PER_CYCLE", 20, 0),
             scheduler_config=scheduler.Config.from_env(),
             pace_config=PaceConfig.from_env(),
