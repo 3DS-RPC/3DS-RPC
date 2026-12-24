@@ -41,7 +41,9 @@ class WorkerConfig:
     # Cap friend mutations per cycle so a large Pretendo window rotation yields
     # to presence polling instead of blocking fast-queue checks for minutes.
     # Zero disables the cap; five-op batches stay intact within the budget.
-    friend_ops_per_cycle: int = 20
+    # 40 clears a worst-case rotation at 4 ops/s while keeping
+    # cycles short enough that fast-queue checks are not badly delayed.
+    friend_ops_per_cycle: int = 40
     scheduler_config: scheduler.Config = field(default_factory=scheduler.Config)
     pace_config: PaceConfig = field(default_factory=PaceConfig)
     backoff_config: Backoff = field(default_factory=Backoff)
@@ -58,7 +60,7 @@ class WorkerConfig:
                 env_int("FRIEND_OP_BATCH_SIZE", _configured_batch_size(), 1),
                 1,
             ),
-            friend_ops_per_cycle=env_int("FRIEND_OP_MAX_PER_CYCLE", 20, 0),
+            friend_ops_per_cycle=env_int("FRIEND_OP_MAX_PER_CYCLE", 40, 0),
             scheduler_config=scheduler.Config.from_env(),
             pace_config=PaceConfig.from_env(),
             backoff_config=Backoff.from_env(),
