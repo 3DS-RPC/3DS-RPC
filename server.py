@@ -37,6 +37,7 @@ from sqlalchemy import and_, delete, func, insert, inspect, select, update
 from sqlalchemy.exc import IntegrityError
 from werkzeug.middleware.proxy_fix import ProxyFix
 
+from api.blocked_user_agents import BLOCKED_USER_AGENTS
 from api.eta import format_next_due
 from api.health import health_reason_label
 from api.love import FriendCodeValidityError, friend_code_to_principal_id
@@ -377,6 +378,18 @@ def ensure_titles_loaded() -> None:
         if title_uid_index:
             return
         cache_titles(fetch=True)
+
+
+@app.before_request
+def _block_blacklisted_user_agents():
+    user_agent = request.headers.get('User-Agent', '').lower()
+    for blocked_agent, reason in BLOCKED_USER_AGENTS.items():
+        if blocked_agent and blocked_agent.lower() in user_agent:
+            return (
+                f'Access denied: your User-Agent is blacklisted for abuse ({reason}).',
+                403,
+                {'Content-Type': 'text/plain; charset=utf-8'},
+            )
 
 
 @app.before_request
