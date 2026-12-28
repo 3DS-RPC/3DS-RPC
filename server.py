@@ -1321,6 +1321,10 @@ def user_page(friend_code: str):
             return render_template('dist/404.html'), 404
         if not user_data['User']['username']:
             user_data['User']['username'] = 'Awaiting first sync'
+    except FriendCodeValidityError:
+        # A malformed friend code is just a missing page, not a server error;
+        # don't log it (and alert the webhook) for every bad URL someone hits.
+        return render_template('dist/404.html'), 404
     except Exception:
         app.logger.exception('user page failed for %s', friend_code)
         return render_template('dist/404.html'), 404

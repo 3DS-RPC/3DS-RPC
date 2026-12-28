@@ -18,7 +18,7 @@ block content
                         p.lead.text-center
                             b {{ data['botFC'] }}
                         
-                        form(action = '/login', method = 'POST')
+                        form#registerForm(action = '/login', method = 'POST')
                             input(type='hidden' name="network" value='{{ data["network"] }}') 
                             // 
                                 the above is a hack, but it'll work
@@ -26,7 +26,7 @@ block content
                                 input#inputFC.form-control(type = 'text', placeholder = '1234-5678-9012', name = 'fc', value = '')
                                 label(for = 'inputFC') Friend Code
                             .d-flex.align-items-center.justify-content-end.mt-4.mb-0
-                                input.btn.btn-primary(type = 'submit', value = 'Register')
+                                input#registerSubmit.btn.btn-primary(type = 'submit', value = 'Register', disabled)
                     .card-footer.text-center
                         .small
                           | By using this service, you agree to the
