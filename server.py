@@ -1210,6 +1210,7 @@ def consoles():
                 refresh_requested=refresh_pending,
                 last_accessed=int(result.last_accessed or 0),
                 priority_check_requested=priority_check_pending,
+                last_priority_check=int(result.last_priority_check or 0),
             )
             tier = console_tier(tier_entry, int(now), scheduler_config)
             # Eligibility is checked without the temporary promotion: only
@@ -1741,6 +1742,7 @@ def request_priority_check(friend_code: int):
         refresh_requested=bool(friend.refresh_requested),
         last_accessed=int(friend.last_accessed or 0),
         priority_check_requested=False,
+        last_priority_check=int(friend.last_priority_check or 0),
     )
     if console_tier(tier_entry, int(now), SchedulerConfig.from_env()) != 'dormant':
         return 'failure!\npriority checks are only available for dormant consoles'

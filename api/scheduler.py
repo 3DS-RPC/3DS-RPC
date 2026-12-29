@@ -9,6 +9,8 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from api.love import FriendCodeValidityError, friend_code_to_principal_id
 from api.settings import (
+    PRIORITY_CHECK_SLOW_GRACE_SECONDS,
+    PRIORITY_CHECK_WINDOW_SECONDS,
     SCHEDULER_FAST_INTERVAL,
     SCHEDULER_FAST_SLOTS,
     SCHEDULER_NEW_WINDOW,
@@ -46,6 +48,8 @@ class Config:
     # consoles in that tier and drove unnecessary Pretendo friend-window churn.
     warm_window: int = SCHEDULER_WARM_WINDOW
     slow_starvation_limit: int = SCHEDULER_SLOW_STARVATION_LIMIT
+    priority_window: int = PRIORITY_CHECK_WINDOW_SECONDS
+    priority_slow_grace: int = PRIORITY_CHECK_SLOW_GRACE_SECONDS
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -75,6 +79,7 @@ class Entry:
     profile_retry_at: int = 0
     username: str | None = None
     priority_check_requested: bool = False
+    last_priority_check: int = 0
 
 
 @dataclass
@@ -97,7 +102,7 @@ def _base_lane(entry: Entry, now: int, config: Config) -> str:
     return "fast" if (online or new) else "slow"
 
 
-def _is_dormant_slow(entry: Entry, now: int, config: Config) -> bool:
+def _is_quiet_dormant(entry: Entry, now: int, config: Config) -> bool:
     """True for offline consoles quiet beyond warm_window (not fast-lane)."""
     if _base_lane(entry, now, config) != "slow":
         return False
@@ -105,13 +110,47 @@ def _is_dormant_slow(entry: Entry, now: int, config: Config) -> bool:
     return activity > 0 and now - activity > config.warm_window
 
 
+def _priority_check_grace_active(entry: Entry, now: int, config: Config) -> bool:
+    """True while a recently requested priority check is still in its grace.
+
+    The grace spans both the fast-lane window and the following slow-lane
+    recovery period, so timing out lands in slow instead of straight in dormant.
+    """
+    if entry.last_priority_check <= 0:
+        return False
+    grace_end = entry.last_priority_check + config.priority_window + config.priority_slow_grace
+    return now < grace_end
+
+
+def _is_dormant_slow(entry: Entry, now: int, config: Config) -> bool:
+    """True for quiet consoles that are not in a post-priority slow grace."""
+    if not _is_quiet_dormant(entry, now, config):
+        return False
+    return not _priority_check_grace_active(entry, now, config)
+
+
+def _priority_check_expired(entry: Entry, now: int, config: Config) -> bool:
+    """True once a priority check's fast-lane window has elapsed."""
+    return (
+        entry.priority_check_requested
+        and entry.last_priority_check > 0
+        and now >= entry.last_priority_check + config.priority_window
+    )
+
+
 def _priority_check_active(entry: Entry, now: int, config: Config) -> bool:
     """Priority check only promotes dormant consoles, never ordinary slow ones.
 
     Slow consoles are already checked every slow_interval, so a priority check
     is reserved for consoles that would otherwise wait out the dormant tier.
+    Offline results keep the promotion in place until the window expires, so a
+    console that was briefly offline does not waste the whole request.
     """
-    return entry.priority_check_requested and _is_dormant_slow(entry, now, config)
+    return (
+        entry.priority_check_requested
+        and not _priority_check_expired(entry, now, config)
+        and _is_quiet_dormant(entry, now, config)
+    )
 
 
 def lane(entry: Entry, now: int, config: Config) -> str:
@@ -143,8 +182,12 @@ def interval_for(entry: Entry, lane_name: str, now: int, config: Config) -> int:
 
 
 def is_due(entry: Entry, lane_name: str, now: int, config: Config) -> bool:
-    # An eligible priority check is explicitly due now; polling clears the flag.
-    if _priority_check_active(entry, now, config):
+    # A newly requested priority check is due immediately; subsequent polls
+    # follow the fast interval because the entry is already in the fast lane.
+    if _priority_check_active(entry, now, config) and (
+        entry.last_priority_check <= 0
+        or entry.last_polled_at < entry.last_priority_check
+    ):
         return True
     interval = interval_for(entry, lane_name, now, config)
     return now - entry.last_polled_at >= interval
@@ -281,6 +324,7 @@ def load_entries(session, network) -> tuple[list[Entry], list[str]]:
                 profile_retry_at=int(friend.profile_retry_at or 0),
                 username=friend.username,
                 priority_check_requested=bool(friend.priority_check_requested),
+                last_priority_check=int(friend.last_priority_check or 0),
             )
         )
     return entries, invalid
@@ -362,6 +406,26 @@ def save_polled(session, network, rows: list[tuple[str, int, int, int]], now: in
     )
 
 
+def expire_priority_checks(session, network, now: int, config: Config | None = None) -> int:
+    """Clears priority-check flags whose fast-lane window has elapsed.
+
+    Timed-out entries are not due for the immediate fast-lane poll, so the
+    worker clears the flag explicitly instead of waiting for the next poll.
+    They remain in the slow tier until the post-window grace expires.
+    """
+    config = config or Config()
+    cutoff = now - max(0, config.priority_window)
+    result = session.execute(
+        update(Friend)
+        .where(Friend.network == network)
+        .where(Friend.priority_check_requested.is_(True))
+        .where(Friend.last_priority_check > 0)
+        .where(Friend.last_priority_check <= cutoff)
+        .values(priority_check_requested=False)
+    )
+    return int(result.rowcount or 0)
+
+
 def forget_friend(session, network, friend_code: str) -> None:
     """Deletes a friend and its schedule/window rows (SQLite has no FK cascade)."""
     session.execute(
@@ -381,24 +445,29 @@ def forget_friend(session, network, friend_code: str) -> None:
     )
 
 
-def _entry_after_poll(entry: Entry, present_pids: set[int], online_pids: set[int] | None, poll_time: int) -> Entry:
+def _entry_after_poll(entry: Entry, present_pids: set[int], online_pids: set[int] | None, poll_time: int, config: Config | None = None) -> Entry:
     """Returns the entry state reflected by this poll's presence result.
 
     The scheduler selected the entry using its pre-poll online flag. A slow
     offline user discovered online (or a fast user discovered offline) changes
     lane after the poll; computing the next due interval from the pre-poll
     state would store a 30-minute ETA for a fast-lane user (or vice versa).
-    The priority-check flag is consumed by the poll so the next interval
-    reflects the observed real state, not the temporary fast-lane promotion.
+    A priority check is only consumed when the console is seen online or its
+    promotion window expires; an offline poll keeps the fast-lane promotion so
+    the request is not wasted by a console that was offline at poll time.
     """
+    config = config or Config()
+    keep_priority = entry.priority_check_requested and not _priority_check_expired(entry, poll_time, config)
     if online_pids is None or entry.pid not in present_pids:
-        return replace(entry, priority_check_requested=False) if entry.priority_check_requested else entry
+        if keep_priority == entry.priority_check_requested:
+            return entry
+        return replace(entry, priority_check_requested=keep_priority)
     online = entry.pid in online_pids
     return replace(
         entry,
         online=online,
         last_online=poll_time if online else entry.last_online,
-        priority_check_requested=False,
+        priority_check_requested=keep_priority and not online,
     )
 
 
@@ -406,11 +475,12 @@ def record_poll_results(session, network, polled: list[Entry], present_pids: set
     """Persists poll times, next due times, and purge decisions for one cycle."""
     rows = []
     purged = []
+    priority_cleared_codes = []
 
     if not remote_read_complete:
         # Empty/partial read: treat as unconfirmed; preserve due times and misses.
         for entry in polled:
-            updated = _entry_after_poll(entry, present_pids, online_pids, poll_time)
+            updated = _entry_after_poll(entry, present_pids, online_pids, poll_time, config)
             lane_name = lane(updated, poll_time, config)
             interval = interval_for(updated, lane_name, poll_time, config)
             rows.append((entry.friend_code, entry.last_polled_at, entry.last_polled_at + interval, entry.consecutive_misses))
@@ -418,7 +488,7 @@ def record_poll_results(session, network, polled: list[Entry], present_pids: set
         return
 
     for entry in polled:
-        updated = _entry_after_poll(entry, present_pids, online_pids, poll_time)
+        updated = _entry_after_poll(entry, present_pids, online_pids, poll_time, config)
         lane_name = lane(updated, poll_time, config)
         add_failed = entry.pid in failed_add_pids
         misses, should_purge = next_misses(
@@ -433,6 +503,8 @@ def record_poll_results(session, network, polled: list[Entry], present_pids: set
             rows.append((entry.friend_code, entry.last_polled_at, entry.last_polled_at + interval, misses))
             continue
         rows.append((entry.friend_code, poll_time, poll_time + interval, misses))
+        if entry.priority_check_requested and not updated.priority_check_requested:
+            priority_cleared_codes.append(entry.friend_code)
         if should_purge:
             purged.append(entry.friend_code)
             print(f'Stopped tracking {entry.friend_code}: absent from the remote friendlist for {misses} slow sweeps')
@@ -447,15 +519,23 @@ def record_poll_results(session, network, polled: list[Entry], present_pids: set
         )
 
     # Keep the UI's "last updated" in sync with the schedule for every user we
-    # actually reached, including confirmed-absent ones. Reaching a user also
-    # consumes any pending priority check; failed adds keep the flag for retry.
+    # actually reached, including confirmed-absent ones. A priority check is
+    # only cleared once the console is seen online or its window has expired;
+    # failed adds and still-offline consoles keep the flag for the next poll.
     polled_codes = [entry.friend_code for entry in polled if entry.pid not in failed_add_pids]
     if polled_codes:
         session.execute(
             update(Friend)
             .where(Friend.friend_code.in_(polled_codes))
             .where(Friend.network == network)
-            .values(last_updated=poll_time, priority_check_requested=False)
+            .values(last_updated=poll_time)
+        )
+    if priority_cleared_codes:
+        session.execute(
+            update(Friend)
+            .where(Friend.friend_code.in_(priority_cleared_codes))
+            .where(Friend.network == network)
+            .values(priority_check_requested=False)
         )
 
     save_polled(session, network, rows, poll_time)

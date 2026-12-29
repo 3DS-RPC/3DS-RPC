@@ -98,6 +98,12 @@ async def _worker_loop(network: NetworkType, session: Session, config: WorkerCon
 		session.rollback()
 		session.expire_all()
 
+		now = int(time.time())
+		# Expired priority bumps fall back to dormant without being polled, so
+		# clear them up front instead of leaving the UI stuck as pending.
+		if scheduler.expire_priority_checks(session, network, now, config.scheduler_config):
+			session.commit()
+
 		entries, invalid_codes = scheduler.load_entries(session, network)
 		if invalid_codes:
 			invalid_set = set(invalid_codes)
@@ -112,7 +118,6 @@ async def _worker_loop(network: NetworkType, session: Session, config: WorkerCon
 			entries = [entry for entry in entries if entry.friend_code not in invalid_set]
 			print(f'[{timestamp}] Dropped {len(invalid_codes)} invalid friend code(s) from {network.lower_name()}')
 
-		now = int(time.time())
 		remote = scheduler.load_remote(session, network)
 		plan = scheduler.select(entries, remote, now, config.scheduler_config)
 

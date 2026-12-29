@@ -98,6 +98,13 @@ PRESENCE_STALE_SECONDS = setting_int("PRESENCE_STALE_SECONDS", 10 * 60)
 # User-facing cooldowns and retry delays.
 REFRESH_COOLDOWN_SECONDS = setting_int("REFRESH_COOLDOWN_SECONDS", 4 * 60 * 60)
 PRIORITY_CHECK_COOLDOWN_SECONDS = setting_int("PRIORITY_CHECK_COOLDOWN_SECONDS", 24 * 60 * 60)
+# How long a requested priority check keeps a dormant console in the fast lane
+# while it is still offline. Polling follows the fast interval during this
+# window; the flag is consumed early once the console is seen online.
+PRIORITY_CHECK_WINDOW_SECONDS = setting_int("PRIORITY_CHECK_WINDOW_SECONDS", 12 * 60 * 60)
+# After the fast-lane window times out, keep the console in the slow tier
+# before it returns to dormant (12h slow grace + 12h fast = 24h cooldown).
+PRIORITY_CHECK_SLOW_GRACE_SECONDS = setting_int("PRIORITY_CHECK_SLOW_GRACE_SECONDS", 12 * 60 * 60)
 PROFILE_RETRY_COOLDOWN_SECONDS = setting_int("PROFILE_RETRY_COOLDOWN_SECONDS", 30 * 60)
 FRIEND_OP_RETRY_COOLDOWN = setting_float("FRIEND_OP_RETRY_COOLDOWN", 10 * 60)
 

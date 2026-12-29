@@ -68,6 +68,8 @@ SCHEDULER_SLOW_STARVATION_LIMIT: int = 24 * 60 * 60  # overdue slow priority cut
 PRESENCE_STALE_SECONDS: int = 10 * 60                # clear Discord status when presence is unconfirmed
 REFRESH_COOLDOWN_SECONDS: int = 4 * 60 * 60          # manual Mii/profile refresh cooldown
 PRIORITY_CHECK_COOLDOWN_SECONDS: int = 24 * 60 * 60  # manual dormant-console priority check cooldown
+PRIORITY_CHECK_WINDOW_SECONDS: int = 12 * 60 * 60    # how long a priority check stays active while offline
+PRIORITY_CHECK_SLOW_GRACE_SECONDS: int = 12 * 60 * 60  # slow-lane grace after the priority window times out
 PROFILE_RETRY_COOLDOWN_SECONDS: int = 30 * 60        # retry delay after profile scrape failure
 FRIEND_OP_RETRY_COOLDOWN: int = 10 * 60              # quarantine delay after friend op failure
 
